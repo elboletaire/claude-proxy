@@ -231,10 +231,7 @@ type Provider struct {
 }
 
 // ErrorsDescribeCredential reports whether an upstream error can be blamed on
-// the credential that carried the request. A delegated-auth gateway retries
-// every account it holds before answering 401, and an attesting gateway answers
-// for its own attestation or network failures, so neither error ever suspends
-// the credential behind it.
+// the credential: false for gateways that answer for their own accounts.
 func (p Provider) ErrorsDescribeCredential() bool {
 	return !p.DelegatedAuth && !p.AttestingGateway
 }
@@ -420,11 +417,8 @@ func GatewayAuthFailure(p ID, body []byte) (string, bool) {
 	return msg, true
 }
 
-// AccountFailure recognises an upstream error that is a verdict on the whole
-// account rather than on one request. Anthropic answers an organisation that
-// does not allow Claude subscription OAuth with a 401 or 403 naming it, and the
-// account stays unusable until the organisation changes that. The returned code
-// and reason are fixed strings; the upstream text is never returned.
+// AccountFailure recognises an account-wide refusal, such as Anthropic's org
+// OAuth block, by its message. It returns fixed strings, never the upstream text.
 func AccountFailure(p ID, status int, body []byte) (code, reason string, ok bool) {
 	if p != Anthropic || (status != http.StatusUnauthorized && status != http.StatusForbidden) {
 		return "", "", false

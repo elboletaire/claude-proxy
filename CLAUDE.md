@@ -97,11 +97,15 @@ Claude Code (ANTHROPIC_BASE_URL → proxy)
         delegated-auth gateway (Codex sidecar) → relayed, status untouched
       → on 429: mark credential "limited", synthesize Retry-After if missing → pass 429 to client
       → on 200: heal "limited" → "active" immediately; a generation success also
-        resets the error streak and lifts a suspension
+        resets the error streak, and lifts a suspension only if that suspension
+        predates the request's start (an in-flight success proves nothing now)
       → on a failed upstream response (post-relay, `noteUpstreamError`): every
         non-429 error bumps `error_count`. A 401/402/403 counts toward suspension
         only on a generation request (`POST /v1/messages`, `/openai/v1/chat/completions`)
-        and never for a model-scoped 403; 400/404/413/422/5xx/529/429/transport never count.
+        and never for a model-scoped 403, and only when its bounded type names the
+        credential (`authentication_error`, `permission_error`, `billing_error`):
+        a region block or an HTML WAF page describes the host, so it never counts.
+        400/404/413/422/5xx/529/429/transport never count.
         Five consecutive identical counted errors over two minutes, or one known
         org-level refusal (`provider.AccountFailure`), set `suspended` with a fixed
         reason. Codex/Gemini (DelegatedAuth) and Privatemode (AttestingGateway) are

@@ -205,9 +205,8 @@ func (p *Pool) bindOnce(ctx context.Context, convID string, prov provider.ID, sc
 	//                     (≥100% on either window), in which case migrate the
 	//                     conversation onto a fresh credential — the same ≥100%
 	//                     cutoff pickActiveLocked applies to new bindings.
-	//   expired, revoked, disabled, suspended → permanent failure on this
-	//                                credential. Auto-rebind to a healthy active
-	//                                cred so the conversation can keep going.
+	//   expired, revoked, disabled, suspended → unusable here: auto-rebind to a
+	//                                healthy active cred.
 	if !newConv {
 		switch c.Status {
 		case creds.StatusExpired, creds.StatusRevoked, creds.StatusDisabled, creds.StatusSuspended:

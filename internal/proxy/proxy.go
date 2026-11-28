@@ -317,7 +317,8 @@ type upstreamError struct {
 }
 
 // modelScopedMarkers name a 403 that refuses one model rather than the account.
-var modelScopedMarkers = []string{"model:", "model_access_suspended", "is suspended for this organization"}
+// Matched against the lower-cased message.
+var modelScopedMarkers = []string{"access to model:", "model_access_suspended", "is suspended for this organization"}
 
 // parseUpstreamError classifies an upstream error body. encoding is the
 // response's Content-Encoding, since the body may be gzip-compressed.
@@ -334,8 +335,9 @@ func parseUpstreamError(p provider.ID, status int, raw []byte, encoding string) 
 		out.errorType = safeErrorType(parsed.Error.Type)
 	}
 	if status == http.StatusForbidden {
+		msg := strings.ToLower(parsed.Error.Message)
 		for _, m := range modelScopedMarkers {
-			if strings.Contains(parsed.Error.Message, m) {
+			if strings.Contains(msg, m) {
 				out.modelScoped = true
 			}
 		}
@@ -362,10 +364,9 @@ func decodeErrorBody(raw []byte, encoding string) []byte {
 }
 
 // countedKind names the error class a failed generation request counts under,
-// or "" when it must not count. Only auth, payment and permission refusals can
-// describe the credential. A 429 is booked as a limit, a 4xx such as 400 or 404
-// describes the request, a 5xx or 529 describes upstream, and a model-scoped
-// 403 refuses one model; none of those says the account is unusable.
+// or "" when it must not count. Only a 401/402/403 whose bounded type names the
+// credential counts: a region block, a WAF page or an edge HTML error describes
+// the host and would suspend every credential alike.
 func countedKind(status int, f upstreamError) string {
 	switch status {
 	case http.StatusUnauthorized, http.StatusPaymentRequired:
@@ -376,23 +377,22 @@ func countedKind(status int, f upstreamError) string {
 	default:
 		return ""
 	}
-	return fmt.Sprintf("%d:%s", status, f.errorType)
+	switch f.errorType {
+	case "authentication_error", "permission_error", "billing_error":
+		return fmt.Sprintf("%d:%s", status, f.errorType)
+	}
+	return ""
 }
 
-// isGenerationRequest reports whether r asks a model for a completion. Only
-// those count toward suspension: a model listing or token count does not show
-// that the account can serve a generation, so it neither extends nor resets a
-// streak.
+// isGenerationRequest reports whether r asks a model for a completion, the only
+// requests that count toward suspension or reset a streak.
 func isGenerationRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost &&
 		(r.URL.Path == "/v1/messages" || r.URL.Path == OpenAIBasePath+"/chat/completions")
 }
 
-// noteUpstreamError books a failed upstream response against the credential
-// that carried it. Every such failure bumps error_count. A known account-level
-// failure suspends at once, and repeated counted failures suspend once the
-// policy is met. Gateways never suspend: their errors describe the gateway
-// (see provider.ErrorsDescribeCredential). The write uses a context that
+// noteUpstreamError books a failed upstream response against its credential;
+// gateways never suspend (see provider.ErrorsDescribeCredential). The write
 // survives a client disconnect, so a suspension is never lost to one.
 func (h *Handler) noteUpstreamError(ctx context.Context, cred *creds.Credential, up provider.Provider, generation bool, status int, f upstreamError) {
 	ctx = context.WithoutCancel(ctx)
@@ -472,7 +472,7 @@ func (h *Handler) failBind(w http.ResponseWriter, err error, prov provider.ID) {
 		http.Error(w, `{"type":"error","error":{"type":"overloaded_error","message":"proxy: no active `+p.Name+` credentials"}}`, http.StatusServiceUnavailable)
 	case errors.Is(err, pool.ErrCredentialOrphaned):
 		w.Header().Set("X-Router-Reason", "credential-orphaned")
-		http.Error(w, `{"type":"error","error":{"type":"authentication_error","message":"proxy: pinned credential revoked; re-import"}}`, http.StatusServiceUnavailable)
+		http.Error(w, `{"type":"error","error":{"type":"authentication_error","message":"proxy: pinned credential unavailable (disabled, revoked or suspended)"}}`, http.StatusServiceUnavailable)
 	default:
 		http.Error(w, "proxy: "+err.Error(), http.StatusBadGateway)
 	}
@@ -507,6 +507,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 	// onto the base rather than swapping a host.
 	up := provider.Get(credProvider(cred))
 	generation := isGenerationRequest(r)
+	started := time.Now()
 	requestURI := r.URL.RequestURI()
 	openAIStream := false
 	inboundOpenAI := IsOpenAIPath(r.URL.Path)
@@ -525,7 +526,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			n, err := w.Write(payload)
-			_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, false)
+			_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, false, started)
 			return forwardResult{status: http.StatusOK, rxBytes: int64(n), complete: err == nil && n == len(payload)}
 		case "/v1/messages":
 			translated, stream, err := translateAnthropicToOpenAI(body)
@@ -696,7 +697,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			return h.forward(w, r, body, requestedModel, fresh, false, captureText, captureSummary)
 		case errors.Is(rerr, creds.ErrTokenAlive):
 			// Not the token's fault: relay upstream's answer as it came. The
-			// The post-relay defer books the error; no status changes here.
+			// post-relay defer books the error; no status changes here.
 			h.log.Warn("upstream 401 on a live token; relayed without a refresh",
 				"cred", cred.ID, "label", cred.Label, "path", r.URL.Path,
 				"error_type", errorType, "err", rerr)
@@ -743,7 +744,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			)
 		}()
 	} else if resp.StatusCode == http.StatusOK {
-		_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, generation)
+		_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, generation, started)
 	}
 
 	defer resp.Body.Close()

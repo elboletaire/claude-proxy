@@ -249,6 +249,29 @@ func TestPrivatemodeGatewayNeverSuspends(t *testing.T) {
 	}
 }
 
+// Host-level refusals say nothing about the account, so they must never count,
+// however many arrive.
+func TestHostLevelRefusalsNeverSuspend(t *testing.T) {
+	const regionBody = `{"error":{"type":"forbidden","message":"Request not allowed"}}`
+	const wafHTML = `<html><head><title>403 Forbidden</title></head><body>blocked</body></html>`
+	for _, tc := range []struct{ name, body string }{
+		{"region block", regionBody},
+		{"edge html", wafHTML},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cs, db, _ := setupProxy(t, answerWith(http.StatusForbidden, tc.body))
+			onlyCredential(t, db, cs)
+			h.Suspend = creds.SuspendPolicy{After: 1}
+			for range 10 {
+				postMessages(t, h, "claude-sonnet-4-5")
+			}
+			if got := statusOf(t, db, cs[0].ID); got.Status != creds.StatusActive {
+				t.Fatalf("host-level 403 suspended the account: %+v", got)
+			}
+		})
+	}
+}
+
 func TestErrorClassificationIsBoundedAndCounted(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -260,6 +283,9 @@ func TestErrorClassificationIsBoundedAndCounted(t *testing.T) {
 		{"plain 403", 403, permissionBody, "403:permission_error"},
 		{"payment", 402, `{"error":{"type":"billing_error"}}`, "402:billing_error"},
 		{"model-scoped 403", 403, modelScopedBody, ""},
+		{"forbidden type", 403, `{"error":{"type":"forbidden","message":"Request not allowed"}}`, ""},
+		{"html 403", 403, `<html>403 Forbidden</html>`, ""},
+		{"html 401", 401, `<html>401</html>`, ""},
 		{"request-shaped 400", 400, `{"error":{"type":"invalid_request_error"}}`, ""},
 		{"rate limit", 429, `{"error":{"type":"rate_limit_error"}}`, ""},
 		{"overloaded", 529, `{"error":{"type":"overloaded_error"}}`, ""},

@@ -111,24 +111,49 @@ func TestMarkSuccessGenerationLiftsSuspensionAndResetsStreak(t *testing.T) {
 	ctx := context.Background()
 	db := testDB(t)
 	c := insertCred(t, db, "a")
-	if _, err := RecordError(ctx, db, c.ID, "", true, "org", SuspendPolicy{}, time.Now()); err != nil {
+	trip := time.Now()
+	if _, err := RecordError(ctx, db, c.ID, "", true, "org", SuspendPolicy{}, trip); err != nil {
 		t.Fatal(err)
 	}
 
 	// A model listing proves nothing about the account.
-	if err := MarkSuccess(ctx, db, c.ID, false); err != nil {
+	if err := MarkSuccess(ctx, db, c.ID, false, trip.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := Get(ctx, db, c.ID); got.Status != StatusSuspended {
 		t.Fatalf("non-generation success lifted the suspension: %q", got.Status)
 	}
 
-	if err := MarkSuccess(ctx, db, c.ID, true); err != nil {
+	if err := MarkSuccess(ctx, db, c.ID, true, trip.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := Get(ctx, db, c.ID)
 	if got.Status != StatusActive || got.StatusReason != "" || !got.StatusSince.IsZero() {
 		t.Fatalf("generation success should heal, got %+v", got)
+	}
+}
+
+// A generation request that started before the suspension and succeeds after
+// it is no evidence about the account now, so it must not lift the suspension.
+func TestInFlightSuccessDoesNotLiftLaterSuspension(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	c := insertCred(t, db, "a")
+	trip := time.Now()
+	if _, err := RecordError(ctx, db, c.ID, "", true, "org", SuspendPolicy{}, trip); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkSuccess(ctx, db, c.ID, true, trip.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := Get(ctx, db, c.ID); got.Status != StatusSuspended || got.StatusReason != "org" {
+		t.Fatalf("in-flight success lifted the suspension: %+v", got)
+	}
+	if err := MarkSuccess(ctx, db, c.ID, true, trip.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := Get(ctx, db, c.ID); got.Status != StatusActive {
+		t.Fatalf("a request started after the suspension should lift it, got %q", got.Status)
 	}
 }
 
@@ -141,7 +166,7 @@ func TestMarkSuccessGenerationResetsStreak(t *testing.T) {
 	reset := insertCred(t, db, "reset")
 	_, _ = RecordError(ctx, db, reset.ID, testKind, false, "r", pol, now)
 	_, _ = RecordError(ctx, db, reset.ID, testKind, false, "r", pol, now)
-	if err := MarkSuccess(ctx, db, reset.ID, true); err != nil {
+	if err := MarkSuccess(ctx, db, reset.ID, true, now); err != nil {
 		t.Fatal(err)
 	}
 	if tripped, _ := RecordError(ctx, db, reset.ID, testKind, false, "r", pol, now); tripped {
@@ -151,7 +176,7 @@ func TestMarkSuccessGenerationResetsStreak(t *testing.T) {
 	kept := insertCred(t, db, "kept")
 	_, _ = RecordError(ctx, db, kept.ID, testKind, false, "r", pol, now)
 	_, _ = RecordError(ctx, db, kept.ID, testKind, false, "r", pol, now)
-	if err := MarkSuccess(ctx, db, kept.ID, false); err != nil {
+	if err := MarkSuccess(ctx, db, kept.ID, false, now); err != nil {
 		t.Fatal(err)
 	}
 	if tripped, _ := RecordError(ctx, db, kept.ID, testKind, false, "r", pol, now); !tripped {

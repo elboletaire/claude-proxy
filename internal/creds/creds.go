@@ -26,8 +26,7 @@ const (
 	StatusRevoked  Status = "revoked"
 	StatusDisabled Status = "disabled"
 	// StatusSuspended is set by RecordError when upstream keeps refusing the
-	// account itself. Unlike disabled it is automatic and carries a reason; it
-	// is cleared by a successful generation request or by an operator enable.
+	// account; a generation success started after that, or an enable, clears it.
 	StatusSuspended Status = "suspended"
 )
 
@@ -110,10 +109,8 @@ func decodeModels(raw string) []Model {
 	return ms
 }
 
-// SuspendPolicy decides when repeated upstream errors suspend a credential.
-// After counts consecutive counted errors of one kind; MinSpan requires that
-// run to have lasted at least that long, so a burst of parallel requests
-// failing together cannot suspend an account on its own.
+// SuspendPolicy: suspend after After consecutive counted errors of one kind
+// spanning at least MinSpan, so a burst of parallel failures cannot do it alone.
 type SuspendPolicy struct {
 	After   int
 	MinSpan time.Duration
@@ -558,10 +555,10 @@ func MarkLimited(ctx context.Context, db *store.DB, id string, retryAfter time.T
 	return err
 }
 
-// MarkSuccess records a 200. Only a generation request is evidence that the
-// credential serves traffic, so only it resets the error streak and lifts a
-// suspension; a model listing or token count proves neither.
-func MarkSuccess(ctx context.Context, db *store.DB, id string, generation bool) error {
+// MarkSuccess records a 200. Only a generation request resets the streak, and
+// it lifts a suspension only if that suspension predates the request's start.
+// The second-granularity comparison is strict, so the safe direction wins ties.
+func MarkSuccess(ctx context.Context, db *store.DB, id string, generation bool, started time.Time) error {
 	now := time.Now().Unix()
 	_, err := db.ExecContext(ctx, `
 		UPDATE credentials
@@ -576,22 +573,16 @@ func MarkSuccess(ctx context.Context, db *store.DB, id string, generation bool) 
 	_, err = db.ExecContext(ctx, `
 		UPDATE credentials
 		SET error_streak=0, error_streak_kind='', error_streak_since=0,
-		    status=CASE WHEN status='suspended' THEN 'active' ELSE status END,
-		    status_reason=CASE WHEN status='suspended' THEN '' ELSE status_reason END,
-		    status_since=CASE WHEN status='suspended' THEN 0 ELSE status_since END
-		WHERE id=?`, id)
+		    status=CASE WHEN status='suspended' AND status_since<? THEN 'active' ELSE status END,
+		    status_reason=CASE WHEN status='suspended' AND status_since<? THEN '' ELSE status_reason END,
+		    status_since=CASE WHEN status='suspended' AND status_since<? THEN 0 ELSE status_since END
+		WHERE id=?`, started.Unix(), started.Unix(), started.Unix(), id)
 	return err
 }
 
-// RecordError counts one upstream error against a credential and reports
-// whether it suspended the credential.
-//
-// kind names a counted error class such as "403:permission_error" and is the
-// only thing that extends a streak; an error of a different kind restarts it.
-// An empty kind only increments error_count, leaving the streak as it was.
-// immediate suspends at once, for a known account-level failure. Suspension
-// applies only to active and limited credentials, so an operator's disable is
-// never overwritten. reason is stored as given and must be a fixed phrase.
+// RecordError counts an upstream error and reports whether it suspended the
+// credential; see CLAUDE.md for the streak rules. Only active or limited rows
+// trip, and reason must be a fixed phrase.
 func RecordError(ctx context.Context, db *store.DB, id, kind string, immediate bool, reason string, pol SuspendPolicy, now time.Time) (bool, error) {
 	var tripped bool
 	err := store.Retry(ctx, func() error {
