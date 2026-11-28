@@ -70,7 +70,8 @@ func FetchResetStatus(ctx context.Context, client *http.Client, accessToken stri
 		return nil, fmt.Errorf("rate limited (429)")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		// The body is not echoed: it can reach the browser through the 502.
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	var r struct {
@@ -85,19 +86,20 @@ func FetchResetStatus(ctx context.Context, client *http.Client, accessToken stri
 	return r.CedarEmber, nil
 }
 
-// Pick returns the grant that would clear limit now (for example "five_hour"),
-// or the reason none can, in the words the UI shows.
-func (s *ResetStatus) Pick(limit string, now time.Time) (*ResetGrant, string) {
-	return s.pick(limit, "", now)
+// Pick returns the first grant that clears every limit in limits (for example
+// {"five_hour"}), or the reason none can, in the words the UI shows.
+func (s *ResetStatus) Pick(limits []string, now time.Time) (*ResetGrant, string) {
+	return s.pick(limits, "", now)
 }
 
 // PickGrant is Pick restricted to one grant id, for checking that a grant the
 // operator chose is still offered.
-func (s *ResetStatus) PickGrant(grantID, limit string, now time.Time) (*ResetGrant, string) {
-	return s.pick(limit, grantID, now)
+func (s *ResetStatus) PickGrant(grantID string, limits []string, now time.Time) (*ResetGrant, string) {
+	return s.pick(limits, grantID, now)
 }
 
-func (s *ResetStatus) pick(limit, grantID string, now time.Time) (*ResetGrant, string) {
+func (s *ResetStatus) pick(limits []string, grantID string, now time.Time) (*ResetGrant, string) {
+	joined := strings.Join(limits, "+")
 	if s.absent {
 		return nil, "unsupported"
 	}
@@ -118,9 +120,9 @@ func (s *ResetStatus) pick(limit, grantID string, now time.Time) (*ResetGrant, s
 		}
 		found = true
 		switch {
-		case !g.clears(limit):
+		case !g.clearsAll(limits):
 			if grantID != "" {
-				reason = "grant does not clear " + limit
+				reason = "grant does not clear " + joined
 			}
 		case g.UnavailableReason != "":
 			if reason == "" {
@@ -141,18 +143,21 @@ func (s *ResetStatus) pick(limit, grantID string, now time.Time) (*ResetGrant, s
 	case len(s.Grants) == 0:
 		reason = "no resets left"
 	default:
-		reason = "no grant clears " + limit
+		reason = "no grant clears " + joined
 	}
 	return nil, reason
 }
 
-// clears reports whether spending g lifts limit. Only seven_day is ever lifted
-// by gives_back_weekly.
-func (g *ResetGrant) clears(limit string) bool {
-	if slices.Contains(g.Clears, limit) {
-		return true
+// clearsAll reports whether spending g lifts every limit. Only seven_day is
+// lifted by gives_back_weekly.
+func (g *ResetGrant) clearsAll(limits []string) bool {
+	for _, limit := range limits {
+		if slices.Contains(g.Clears, limit) || (limit == "seven_day" && g.GivesBackWeekly) {
+			continue
+		}
+		return false
 	}
-	return limit == "seven_day" && g.GivesBackWeekly
+	return len(limits) > 0
 }
 
 // usable mirrors the CLI's grant test: not paused, with a reset left or one
@@ -175,10 +180,8 @@ func parseInstant(s *string) (time.Time, bool) {
 	return t, err == nil
 }
 
-// ClaimResult is the answer of POST reset_rate_limits. Result is one of
-// reset, already_used, not_limited, cooldown, ineligible or unavailable as
-// Anthropic reports them, or rate_limited (429) and auth_error (401/403) when
-// the call itself was refused.
+// ClaimResult is the answer of POST reset_rate_limits. Result is what Anthropic
+// reported, or rate_limited (429) / auth_error (401/403) when the call was refused.
 type ClaimResult struct {
 	Result         string   `json:"result"`
 	Reason         string   `json:"reason,omitempty"`
@@ -188,11 +191,9 @@ type ClaimResult struct {
 	CooldownUntil  *string  `json:"cooldown_until,omitempty"`
 }
 
-// ClaimReset spends grantID on the organization orgUUID. requestID is the
-// idempotency key: the caller reuses it when retrying a claim whose outcome is
-// unknown. A transport error or an unparseable 200 is returned as err; HTTP
-// refusals come back as a ClaimResult with rate_limited, auth_error or
-// unavailable.
+// ClaimReset spends grantID for orgUUID. requestID is the idempotency key, reused
+// when retrying a claim of unknown outcome. Transport and parse failures are
+// errors; HTTP refusals are results (rate_limited, auth_error, unavailable).
 func ClaimReset(ctx context.Context, client *http.Client, accessToken, orgUUID, grantID, requestID string) (*ClaimResult, error) {
 	payload, err := json.Marshal(map[string]string{
 		"program":    "cedar_ember",

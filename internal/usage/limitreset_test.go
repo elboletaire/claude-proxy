@@ -68,14 +68,23 @@ func TestFetchResetStatusErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
+		body   string
 	}{
-		{"rate limited", http.StatusTooManyRequests},
-		{"unauthorized", http.StatusUnauthorized},
+		{"rate limited", http.StatusTooManyRequests, ""},
+		{"unauthorized", http.StatusUnauthorized, "secret-echo"},
+		{"server error", http.StatusInternalServerError, "secret-echo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			useBaseURL(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(tc.status) })
-			if _, err := FetchResetStatus(context.Background(), http.DefaultClient, "tok"); err == nil {
+			useBaseURL(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			_, err := FetchResetStatus(context.Background(), http.DefaultClient, "tok")
+			if err == nil {
 				t.Fatal("expected error")
+			}
+			if strings.Contains(err.Error(), "secret-echo") {
+				t.Fatalf("error echoes the upstream body: %v", err)
 			}
 		})
 	}
@@ -189,7 +198,7 @@ func TestPick(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := statusFrom(t, tc.body)
-			g, reason := st.Pick(tc.limit, resetNow)
+			g, reason := st.Pick([]string{tc.limit}, resetNow)
 			if tc.grant != "" {
 				if g == nil || g.ID != tc.grant || reason != "" {
 					t.Fatalf("Pick = %v, %q; want grant %q", g, reason, tc.grant)
@@ -203,17 +212,61 @@ func TestPick(t *testing.T) {
 	}
 }
 
+func TestPickMultipleWindows(t *testing.T) {
+	both := []string{"five_hour", "seven_day"}
+	for _, tc := range []struct {
+		name   string
+		body   string
+		grant  string
+		reason string
+	}{
+		{
+			name:   "five-hour grant alone does not clear seven_day",
+			body:   `{"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":1,"clears":["five_hour"]}]}}`,
+			reason: "no grant clears five_hour+seven_day",
+		},
+		{
+			name:  "grant clearing both",
+			body:  `{"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":1,"clears":["five_hour","seven_day"]}]}}`,
+			grant: "g1",
+		},
+		{
+			name:  "gives_back_weekly plus five_hour",
+			body:  `{"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":1,"clears":["five_hour"],"gives_back_weekly":true}]}}`,
+			grant: "g1",
+		},
+		{
+			name:   "gives_back_weekly alone does not clear five_hour",
+			body:   `{"cedar_ember":{"eligible":true,"grants":[{"id":"g1","resets_left":1,"gives_back_weekly":true}]}}`,
+			reason: "no grant clears five_hour+seven_day",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, reason := statusFrom(t, tc.body).Pick(both, resetNow)
+			if tc.grant != "" {
+				if g == nil || g.ID != tc.grant || reason != "" {
+					t.Fatalf("Pick = %v, %q", g, reason)
+				}
+				return
+			}
+			if g != nil || reason != tc.reason {
+				t.Fatalf("Pick = %v, %q; want %q", g, reason, tc.reason)
+			}
+		})
+	}
+}
+
 func TestPickGrant(t *testing.T) {
 	st := statusFrom(t, `{"cedar_ember":{"eligible":true,"grants":[
 		{"id":"g1","resets_left":1,"clears":["five_hour"]},
 		{"id":"g2","resets_left":1,"clears":["seven_day"]}]}}`)
-	if g, reason := st.PickGrant("g1", "five_hour", resetNow); g == nil || reason != "" {
+	if g, reason := st.PickGrant("g1", []string{"five_hour"}, resetNow); g == nil || reason != "" {
 		t.Fatalf("g1: %v %q", g, reason)
 	}
-	if g, reason := st.PickGrant("g2", "five_hour", resetNow); g != nil || reason != "grant does not clear five_hour" {
+	if g, reason := st.PickGrant("g2", []string{"five_hour"}, resetNow); g != nil || reason != "grant does not clear five_hour" {
 		t.Fatalf("g2: %v %q", g, reason)
 	}
-	if g, reason := st.PickGrant("g3", "five_hour", resetNow); g != nil || reason != "grant not offered" {
+	if g, reason := st.PickGrant("g3", []string{"five_hour"}, resetNow); g != nil || reason != "grant not offered" {
 		t.Fatalf("g3: %v %q", g, reason)
 	}
 }
