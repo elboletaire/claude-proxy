@@ -222,8 +222,8 @@ value claims.
   `status_reason` and `status_since` (RFC3339) are present only while `status`
   is `suspended`: the proxy stopped selecting the credential after repeated
   account-level upstream refusals. `status_reason` is a fixed proxy phrase, never
-  the upstream message. The UI shows it under the status badge and as its tooltip,
-  and offers "Re-enable".
+  the upstream message. The UI shows it as a line across the card and as the
+  status badge's tooltip, and offers "Re-enable".
 - `POST /api/credentials` `{credentials_json, label, weight?}` → import pasted
   `.credentials.json` (use `ingest.ImportFromJSON`; verifies liveness, rejects dupes).
 - `POST /api/credentials/{id}/tier` `{tier:string}` → `{ok:true}`. Updates only
@@ -314,8 +314,12 @@ value claims.
   rejected before the code is spent. Responses never contain tokens.
 - `POST /api/credentials/oauth/cancel` `{session}` → forget a pending sign-in.
 - `POST /api/credentials/{id}/disable` | `/enable` (SetStatus disabled/active).
-  `/enable` also clears a suspension (`status_reason`, `status_since` and the
-  error streak); a suspended credential is not healed by anything else.
+  Both clear a suspension (`status_reason`, `status_since` and the error streak).
+  A suspension is lifted only by `/enable`, an endpoint change
+  (`POST /api/credentials/{id}/endpoint`, which re-verifies the key first), a
+  token update or reconnect, or a successful generation request that started
+  after the suspension. A token refresh, the usage poller and a restart do not
+  lift it.
 - `POST /api/credentials/{id}/refresh` → `{ok,id,refreshed,expires_at}`. Not
   forced (`Refresher.Refresh`): the token endpoint is called only when the
   access token expires within 5 minutes or the login is `revoked`, because a
