@@ -35,18 +35,21 @@ type credView struct {
 	Editable     bool   `json:"endpoint_editable"`
 	// Models is the credential's own catalogue, populated for custom hosts,
 	// which declare their models rather than publishing a /v1/models.
-	Models              []creds.Model `json:"models,omitempty"`
-	Status              string        `json:"status"`
-	ExpiresAt           string        `json:"expires_at"`
-	RetryAfter          string        `json:"retry_after,omitempty"`
-	LastSuccessAt       string        `json:"last_success_at,omitempty"`
-	Last429At           string        `json:"last_429_at,omitempty"`
-	LastRequestAt       string        `json:"last_request_at,omitempty"`
-	RequestCount        int64         `json:"request_count"`
-	SuccessCount        int64         `json:"success_count"`
-	ErrorCount          int64         `json:"error_count"`
-	Weight              int           `json:"weight"`
-	ActiveConversations int           `json:"active_conversations"`
+	Models []creds.Model `json:"models,omitempty"`
+	Status string        `json:"status"`
+	// StatusReason and StatusSince (RFC3339) are set only while suspended.
+	StatusReason        string `json:"status_reason,omitempty"`
+	StatusSince         string `json:"status_since,omitempty"`
+	ExpiresAt           string `json:"expires_at"`
+	RetryAfter          string `json:"retry_after,omitempty"`
+	LastSuccessAt       string `json:"last_success_at,omitempty"`
+	Last429At           string `json:"last_429_at,omitempty"`
+	LastRequestAt       string `json:"last_request_at,omitempty"`
+	RequestCount        int64  `json:"request_count"`
+	SuccessCount        int64  `json:"success_count"`
+	ErrorCount          int64  `json:"error_count"`
+	Weight              int    `json:"weight"`
+	ActiveConversations int    `json:"active_conversations"`
 
 	// LoginEndsAt (creds.LoginEndsAt) and RefreshDeadlineAt, RFC3339 UTC, are
 	// present only when the login's deadline is known.
@@ -347,6 +350,12 @@ func (s *Server) listCreds(w http.ResponseWriter, r *http.Request) {
 		}
 		if c.Last429At != nil {
 			v.Last429At = c.Last429At.Format(time.RFC3339)
+		}
+		if c.Status == creds.StatusSuspended {
+			v.StatusReason = c.StatusReason
+			if !c.StatusSince.IsZero() {
+				v.StatusSince = c.StatusSince.UTC().Format(time.RFC3339)
+			}
 		}
 		var n int
 		_ = s.db.QueryRowContext(ctx,

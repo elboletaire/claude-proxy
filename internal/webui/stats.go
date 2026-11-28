@@ -365,7 +365,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				creds["active"] += c
 			case "limited":
 				creds["limited"] += c
-			case "expired", "revoked":
+			case "expired", "revoked", "suspended":
 				creds["errored"] += c
 			}
 		}

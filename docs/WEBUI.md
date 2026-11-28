@@ -84,7 +84,8 @@ the selected window into equal intervals.
 - `GET /api/overview` → totals for header tiles:
   `{requests_24h, tokens_24h:{input,output,cache_read,cache_creation}, active_conversations,
     credentials:{total,active,limited,errored}, users_total, avg_latency_ms_24h,
-    error_rate_24h}`.
+    error_rate_24h}`. `errored` counts `revoked`, `expired` and `suspended`
+    credentials.
 
 ### Statistics
 - `GET /api/stats/requests?period&buckets&group_by=user|credential|none` →
@@ -218,6 +219,11 @@ value claims.
   login stops serving, the later of the deadline and `expires_at`. The UI shows
   them as "refresh until" and "login ends" (warning style under 7 days,
   "login ended — sign in again" once past).
+  `status_reason` and `status_since` (RFC3339) are present only while `status`
+  is `suspended`: the proxy stopped selecting the credential after repeated
+  account-level upstream refusals. `status_reason` is a fixed proxy phrase, never
+  the upstream message. The UI shows it under the status badge and as its tooltip,
+  and offers "Re-enable".
 - `POST /api/credentials` `{credentials_json, label, weight?}` → import pasted
   `.credentials.json` (use `ingest.ImportFromJSON`; verifies liveness, rejects dupes).
 - `POST /api/credentials/{id}/tier` `{tier:string}` → `{ok:true}`. Updates only
@@ -307,7 +313,9 @@ value claims.
   sign-in. An unknown `credential_id` (`404`) or a sidecar gateway (`409`) is
   rejected before the code is spent. Responses never contain tokens.
 - `POST /api/credentials/oauth/cancel` `{session}` → forget a pending sign-in.
-- `POST /api/credentials/{id}/disable` | `/enable` (SetStatus disabled/active)
+- `POST /api/credentials/{id}/disable` | `/enable` (SetStatus disabled/active).
+  `/enable` also clears a suspension (`status_reason`, `status_since` and the
+  error streak); a suspended credential is not healed by anything else.
 - `POST /api/credentials/{id}/refresh` → `{ok,id,refreshed,expires_at}`. Not
   forced (`Refresher.Refresh`): the token endpoint is called only when the
   access token expires within 5 minutes or the login is `revoked`, because a

@@ -145,7 +145,8 @@ function subCard(r) {
   const scoped = r.seven_day_scoped || null;
   const sel = r.selection || null;
   const noUsageAPI = r.has_usage_api === false;
-  return el("article", { class: "card sub-card" + (r.status === "disabled" ? " sub-card--disabled" : ""), "aria-label": r.label || r.credential_id }, [
+  const off = r.status === "disabled" || r.status === "suspended";
+  return el("article", { class: "card sub-card" + (off ? " sub-card--disabled" : ""), "aria-label": r.label || r.credential_id }, [
     el("div", { class: "sub-card__head" }, [
       el("div", { class: "sub-card__identity" }, [
         el("h3", { class: "sub-card__name", text: r.label || r.credential_id }),

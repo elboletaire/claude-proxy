@@ -48,6 +48,8 @@ type credView struct {
 	SubscriptionType    string `json:"subscription_type,omitempty"`
 	Provider            string `json:"provider"`
 	Status              string `json:"status"`
+	StatusReason        string `json:"status_reason,omitempty"`
+	StatusSince         string `json:"status_since,omitempty"`
 	ExpiresAt           string `json:"expires_at"`
 	RetryAfter          string `json:"retry_after,omitempty"`
 	LastSuccessAt       string `json:"last_success_at,omitempty"`
@@ -81,6 +83,12 @@ func (h *Handler) listCreds(w http.ResponseWriter, r *http.Request) {
 		}
 		if c.LastRequestAt != nil {
 			v.LastRequestAt = c.LastRequestAt.Format(time.RFC3339)
+		}
+		if c.Status == creds.StatusSuspended {
+			v.StatusReason = c.StatusReason
+			if !c.StatusSince.IsZero() {
+				v.StatusSince = c.StatusSince.Format(time.RFC3339)
+			}
 		}
 		if c.RetryAfter != nil {
 			v.RetryAfter = c.RetryAfter.Format(time.RFC3339)

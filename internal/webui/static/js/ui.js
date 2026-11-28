@@ -61,6 +61,7 @@ export function statusBadge(status) {
     errored: "critical",
     error: "critical",
     expired: "critical",
+    suspended: "critical",
   };
   const kind = map[s] || "muted";
   return el("span", { class: `badge badge--${kind}` }, [
