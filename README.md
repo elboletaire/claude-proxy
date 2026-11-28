@@ -1263,16 +1263,34 @@ intentionally out of scope for this PoC.
 
 ## Forwarding semantics
 
-The proxy modifies **only**:
+For an Anthropic-compatible upstream the proxy changes a request only in these
+places and forwards everything else as sent.
+
+Headers:
 
 - `Authorization` — replaced with `Bearer <bound_credential.access_token>`
 - `X-Api-Key` — stripped (never mixed with OAuth)
 - `X-Router-*` — stripped (router-internal headers)
+- `Anthropic-Version`, `Anthropic-Beta` and `Accept-Encoding` — stripped only for
+  custom OpenAI hosts and the `/openai/v1` surface, where the request is translated
+- `Accept-Encoding` — stripped when the response's model name has to be rewritten
+  back to the one the client asked for (Go's transport then decompresses gzip itself)
 
-Everything else is forwarded verbatim. SSE responses are passed byte-for-byte
-with per-chunk `http.Flusher.Flush()` so streaming feels native. The request
-body is buffered once (16 MiB cap) so the proxy can replay it on a 401-retry
-with a refreshed token.
+Body:
+
+- `model` — the name shown in the picker (`claude-glm-*`, `claude-gpt-*`,
+  `claude-<custom>`…) is replaced by the upstream's own
+- `system` — Claude Agent SDK's identity line is removed when present, for every
+  provider; a request without it goes upstream byte for byte
+- custom OpenAI hosts and `/openai/v1` — translated between the Anthropic
+  Messages and Chat Completions formats
+- Privatemode — a per-user `cache_salt` is added to `/v1/messages`
+
+SSE responses are passed byte-for-byte with per-chunk `http.Flusher.Flush()` so
+streaming feels native. The one response change: when upstream reports a model
+name other than the one the client asked for, the client's own name is restored
+in it. The request body is buffered once (16 MiB cap) so the proxy can replay it
+on a 401-retry with a refreshed token.
 
 ## Layout
 

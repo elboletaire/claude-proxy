@@ -25,7 +25,7 @@ Use Go's `testing` package and name tests `TestBehavior`; prefer table-driven ca
 
 ## Commit & Pull Request Guidelines
 
-Recent commits use concise, lowercase, imperative subjects such as `add per-user usage limits`. Keep commits focused. Pull requests should explain behavior and motivation, identify configuration or schema effects, link relevant issues, and report `make test` and `make lint` results. Include screenshots for UI changes and update documentation when operator workflows change.
+Commit subjects use conventional commits, `type(scope): lowercase summary`, such as `fix(creds): refresh only tokens that stopped working` or `feat(proxy): spread claude code subagents across subscriptions`. Keep commits focused, with no AI attribution and no `Co-Authored-By` trailers. Pull requests should explain behavior and motivation, identify configuration or schema effects, link relevant issues, and report `make test` and `make lint` results. Include screenshots for UI changes and update documentation when operator workflows change.
 
 ## Security & Configuration
 

@@ -516,7 +516,7 @@ queries must use the indexes on `request_log(ts)` / `usage_history(credential_id
   mirrors the pool exactly (`pool.EffectiveScore` = `weight × room_7d^1.5
   × (1 + urgency)`, where `urgency = max(0, room_7d / remaining_fraction_7d − 1)`
   favours weekly windows about to reset with allowance unspent; `room_5h` is shown, not weighed (the 5-hour window only excludes a credential at 100%); the same
-  function drives `weightedRandPick` and the Codex rebalance loop),
+  function drives `weightedRandPick` and scores sidecar accounts that publish a 7-day window, while one that publishes none (Gemini, whose single bucket is mapped onto `five_hour`) is scored `weight × room_5h` by `codexgateway.AccountScore`),
   `share_pct` = score/Σscore×100 across active credentials of the same provider,
   `saturated` = latest snapshot ≥100% on either window (excluded from new bindings).
 - **`GET /api/stats/selection?period|from,to&buckets`** → how often each credential is
