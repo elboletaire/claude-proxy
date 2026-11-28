@@ -323,6 +323,47 @@ value claims.
   input, `404` for a missing credential, `409` for synthetic gateway rows.
   Does not alter provider, endpoint, status, models, or OAuth/API-key secrets.
   Endpoint changes use the independently verified `/endpoint` operation.
+- `GET /api/credentials/{id}/limit-reset` → rate-limit reset availability for a
+  saturated Anthropic subscription. **Experimental and undocumented**: it wraps
+  an Anthropic experiment (the `cedar_ember` block of `GET /api/oauth/usage`, and
+  `POST /api/organizations/{org}/reset_rate_limits`) that the Claude Code CLI
+  reads but Anthropic does not document. It may change or disappear without
+  notice, and it was not exercised against a live account when written; every
+  response is tolerated defensively, and any failure simply means no reset is
+  offered. Only Anthropic OAuth credentials can reset. The route answers without
+  contacting Anthropic unless the latest `usage_history` snapshot has a window
+  at 100% (five-hour checked first). The reset status is cached for 60 seconds.
+  Response (HTTP 200):
+  - `{"available":false,"reason":"not_saturated"}`: no window at 100%; no upstream call.
+  - `{"available":false,"reason":"unsupported"}`: not an Anthropic credential, or
+    the account publishes no `cedar_ember` block.
+  - `{"available":false,"reason":"<why>"}` otherwise, with `cooldown_until` and
+    `weekly_resets_at` when the status has them. `<why>` is the grant's
+    `unavailable_reason`, the account's `ineligible_reason`, `cooldown`,
+    `no resets left`, `no grant clears five_hour`, and so on.
+  - `{"available":true,"saturated_window":"five_hour","grant":{"id","label","kind","resets_left","ends_at"},"cooldown_until"?,"weekly_resets_at"?}`:
+    `kind` is the grant's type (`session`, `weekly` or `full`), `ends_at` is
+    RFC3339 or null.
+  `502` when the status request to Anthropic fails.
+- `POST /api/credentials/{id}/limit-reset` `{grant_id}` → spend the grant
+  (`usage.ClaimReset`). **Experimental, as above.** `grant_id` must match
+  `[a-z0-9_-]{1,40}`, else `400`. The credential's lock serialises concurrent
+  POSTs, so only one claim is sent. Under that lock the route re-reads the
+  latest snapshot and the reset status, and sends nothing unless the window is
+  still saturated and the named grant is still offered. Otherwise it answers
+  `409` with the same body as the GET (`available:false` and a `reason`). The
+  claim's `request_id` is an idempotency key: it is reused for the same
+  credential and grant for 10 minutes after a claim that ended in `unavailable`,
+  `rate_limited`, `auth_error` or a transport error, and is fresh otherwise.
+  The organization UUID comes from `GET /api/oauth/profile`. The response is
+  `200` with Anthropic's answer, whatever its value:
+  `{"result":"reset"|"already_used"|"not_limited"|"cooldown"|"ineligible"|"unavailable"|...,"reason"?,"resets_left"?,"cleared"?,"weekly_resets_at"?,"cooldown_until"?}`.
+  `rate_limited` (Anthropic answered 429) and `auth_error` (401/403) are
+  returned the same way, with `reason` set to the HTTP status. Other non-200
+  statuses come back as `unavailable`. `502` when the profile lookup or the
+  claim fails in transport. On `reset` the route heals a `limited` credential to
+  `active` (`creds.MarkSuccess`), takes a fresh usage snapshot, and drops the
+  status cache. `400` for an invalid body, `404` for an unknown credential.
 - `PUT  /api/credentials/{id}/tokens` `{credentials_json}` → `ingest.UpdateFromFile` logic
 - `DELETE /api/credentials/{id}` (creds.Delete)
 
