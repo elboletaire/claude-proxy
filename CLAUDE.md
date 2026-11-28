@@ -42,6 +42,7 @@ make up             # Start containers
 make health         # Verify proxy is running
 make logs           # Tail proxy logs
 make down           # Stop and remove containers
+make help           # Every target with its arguments (token, rotate-token, fix-perms, tui, …)
 ```
 
 ### Web UI development
@@ -399,11 +400,14 @@ model that served a request — and leaves the top-level `quota.signals` empty,
 so `latestQuota` takes the top-level block when it has signals and otherwise
 the most recently observed per-model block (the account-level windows are the
 same in every model's block). A background loop
-(`codexgateway.RebalanceLoop`, every 90s) reads accounts, computes each
-effective score with `pool.EffectiveScore(base_weight, fh%, sd%,
-sd_resets_at, now)` — the same function `weightedRandPick` uses — normalizes
-to an integer in `[1, 1000]`, and pushes it via `SetWeight`. The sidecar's
-routing strategy must therefore be `weighted-round-robin`
+(`codexgateway.RebalanceLoop`, every 90s) reads accounts, scores each with
+`codexgateway.AccountScore`, normalizes to an integer in `[1, 1000]`, and
+pushes it via `SetWeight`. `AccountScore` is `pool.EffectiveScore(base_weight,
+sd%, sd_resets_at, now)` — the same function `weightedRandPick` uses, so only
+the 7-day window weighs — for a plan that publishes a 7-day window, and
+`base_weight × room_5h` for an account that publishes none (Gemini, see
+below). The sidecar's routing strategy must therefore be
+`weighted-round-robin`
 (`config/cliproxy.yaml.tmpl`); with `round-robin` the computed weights are
 ignored. Windows are picked by their published length (300 min → 5h, 10080
 min → 7d), not by primary/secondary name, because the mapping is
@@ -505,6 +509,15 @@ zero values: an exhausted bucket arrives without `remainingFraction` and must
 read as 0% remaining. Readings are cached a minute (tier an hour); a failed
 fetch serves the last good reading rather than a zero, which would attract
 traffic to a spent account.
+
+**Gemini weights follow the quota.** `codexgateway.AccountScore` weighs the
+7-day window when the account publishes one. Gemini reports a single bucket,
+which `parseGeminiQuota` maps onto `five_hour`, so a Gemini account is scored
+`base_weight × room_5h` instead, and `EffectiveWeights` floors a spent one at
+1. Reading only the 7-day window, as `7249548` did, makes every Gemini account
+score its base weight whatever quota remains;
+`TestEffectiveWeightsFollowsQuotaWithoutWeeklyWindow` pins the quota-aware
+result.
 
 **`antigravity-credits: false`** in `config/cliproxy.yaml.tmpl`: when the
 subscription quota runs out the sidecar must not silently fall back to paid
@@ -655,6 +668,9 @@ shorten(agentID)`; see [Subagents on their own subscriptions](#subagents-on-thei
 | `internal/ingest/` | OAuth `.credentials.json` parser/importer; stores web OAuth sign-ins (`ImportOAuth`, `UpdateFromOAuth`) |
 | `internal/claudeoauth/` | Anthropic subscription sign-in from the web UI: Claude Code's manual-code OAuth flow (PKCE verifier kept in memory, code exchange, profile-based plan detection) |
 | `internal/admin/` | Admin REST API (`/admin/*` routes) |
+| `internal/claudioapi/` | `/v1/claudio/*` API for the claudio client, its raw-path namespace guard, and the in-memory device-login store (see [Claudio API](#claudio-api-internalclaudioapi)) |
+| `internal/sessionbind/` | In-memory LRU of Claude Code session ID → credential and pool route, behind `/v1/claudio/session` and `/session/switch` |
+| `internal/subscriptionstats/` | Read-only traffic and observed-quota report behind the web UI's subscription-value page (`GET /api/stats/subscriptions`); never touches routing |
 | `internal/plugins/` | Plugins served to claudio (`plugins`, `plugin_env` tables): every validation limit; CLI, `/api/plugins` and `/v1/claudio/plugins` all call it. Env values only leave through `ListForClient` |
 | `internal/usertoken/` | Named per-user bearer tokens (optional unique `email`, `CreateForEmail`/`LookupByEmail` for the claudio login); request identity (`Identity{IsAdmin,FullCapture,...}` in context); output-token usage limits (`limit.go`) |
 | `internal/usage/` | Anthropic usage API client, background poller, history storage + asciigraph chart |
@@ -665,6 +681,13 @@ shorten(agentID)`; see [Subagents on their own subscriptions](#subagents-on-thei
 - **Credential Refresher** (`internal/creds/refresh.go`): every 60s refreshes only tokens whose `expires_at < now+5min`, logging failures and revocations; on an upstream 401 it refreshes and retries only after `/api/oauth/profile` confirms the token is dead (`RefreshRejected`)
 - **Pool Janitor** (`internal/pool/pool.go`): cleans up stale conversation→credential bindings
 - **Usage Poller** (`internal/usage/`): periodically fetches 5h/7d utilization per credential into `usage_history` (this feeds the selection score)
+- **Routing loop** (`pool.RoutingLoop`): drains the `routing_event` queue, prunes it, and records expiry shadow forecasts when `EXPIRY_POLICY=shadow`
+- **Codex/Gemini rebalance** (`codexgateway.RebalanceLoop`, 90s): pushes per-account effective weights to the sidecar; only when the sidecar is configured
+- **Prompt janitor** (`proxy.PromptJanitor`): hourly retention purge of `prompt_log`/`conversation_message`; off when `PROMPT_RETENTION_DAYS=0`
+- **Catalogue refresh** (`proxy.Handler.StartCatalogueRefresh`): warms and renews the `/v1/models` cache every 5 min
+- **claudio login sweeper** (`claudioapi.Logins.Run`): expires pending device logins; only with SSO
+
+All are started from `cmd/claude-proxy/main.go` (`serve`).
 
 ### Selection Algorithm (`internal/pool/pool.go`)
 
@@ -786,7 +809,7 @@ without storing raw upstream error text.
 
 ### Storage Schema (SQLite)
 
-Tables (`internal/store/schema.go`), among them `plugins` and `plugin_env` (claudio plugins, env values are secrets) and `user_tokens.email` (unique when set, partial index added in the ALTER list): `credentials` (incl. `provider`:
+Tables (`internal/store/schema.go`), among them `plugins` and `plugin_env` (claudio plugins, env values are secrets), `routing_event` (hashed routing audit, see Selection Algorithm), `codex_account_weight` (operator base weights for sidecar accounts), `app_secret` (secrets generated once and kept across restarts, e.g. UI session signing; never exposed) and `user_tokens.email` (unique when set, partial index added in the ALTER list): `credentials` (incl. `provider`:
 `anthropic` | `glm` | `mimo` | `codex` | `gemini` | `privatemode` | `custom` | `custom_openai`, added via
 the swallow-duplicate `ALTER TABLE` mechanism — its `DEFAULT 'anthropic'` is
 what migrates existing rows, no backfill needed),
@@ -834,13 +857,18 @@ busy timeout.
 The Docker/Compose workflow reads runtime configuration from `.env` (copy from
 `.env.example`; `make env` also generates missing auth and Codex keys). A direct
 `go run`/binary invocation reads flags and `CLAUDE_PROXY_*` environment variables
-instead; it does not load `.env` automatically. Key Compose variables:
+instead; it does not load `.env` automatically. The Codex/Gemini sidecar is
+enabled for a direct run only when `CLAUDE_PROXY_CODEX_BASE_URL`,
+`CLAUDE_PROXY_CODEX_API_KEY` and `CLAUDE_PROXY_CODEX_MANAGEMENT_KEY` are all set;
+with any missing the sidecar is off and its two gateway credentials are marked
+`disabled`, so Codex and Gemini models are neither listed nor served. Key
+Compose variables:
 
 | Variable | Default | Notes |
 |---|---|---|
 | `HOST_BIND` | `127.0.0.1` | Bind address; change to `0.0.0.0` only when behind TLS |
 | `HOST_PORT` | `8787` | Listening port |
-| `PROXY_AUTH_TOKEN` | _(empty)_ | Admin bearer token; empty = no auth. Per-user tokens (see `users`) authenticate alongside this. |
+| `PROXY_AUTH_TOKEN` | _(empty)_ | Admin bearer token (`CLAUDE_PROXY_AUTH_TOKEN`, or `--auth-token`); empty = no auth. Per-user tokens (see `users`) authenticate alongside this. |
 | `LOG_LEVEL` | `info` | `debug\|info\|warn\|error` |
 | `LOG_FORMAT` | `auto` | `pretty\|text\|json\|auto` |
 | `LOG_COLOR` | `auto` | `auto\|always\|never` |
@@ -848,12 +876,13 @@ instead; it does not load `.env` automatically. Key Compose variables:
 | `MODELS_1M` | _(enabled)_ | Append `[1m]` model variants to `GET /v1/models` for Claude Code gateway model discovery (`CLAUDE_PROXY_MODELS_1M`); set `0` to disable |
 | `REBALANCE_SESSIONS` | `1` | Proactive long-session rebalance for direct Anthropic subscriptions, announced via an API header notice (`CLAUDE_PROXY_REBALANCE_SESSIONS`; `0` disables it). Account-bound conversations never migrate. |
 | `EXPIRY_POLICY` | `shadow` | `off` or `shadow` only (`CLAUDE_PROXY_EXPIRY_POLICY`, `--expiry-policy`). Records bounded unused-quota forecasts in Routing activity; never changes routing. |
-| `OAUTH_CLIENT_ID` (+ `OAUTH_ISSUER`, `_CLIENT_SECRET`, `_REDIRECT_URL`, `_COOKIE_KEYS`, `_ALLOWED_EMAILS`) | _(empty)_ | Web UI single sign-on via OpenID Connect (`CLAUDE_PROXY_OAUTH_*`, env only; issuer default `https://oauth.vocdoni.org`). Set ⇒ replaces the password: `/api/login` 404s, sign-in at `/auth/login` (`internal/webui/sso.go`, `vocauth` kit). `_ALLOWED_EMAILS` = the administrators (empty ⇒ every signed-in account, warned at start); `CLAUDE_PROXY_LOGIN_DOMAINS` (default `vocdoni.org`) = who may sign in at all. Unset ⇒ password login, the open-source default. Contract in `docs/WEBUI.md` |
+| `OAUTH_CLIENT_ID` (+ `OAUTH_ISSUER`, `_CLIENT_SECRET`, `_REDIRECT_URL`, `_COOKIE_KEYS`, `_ALLOWED_EMAILS`) | _(empty)_ | Web UI single sign-on via OpenID Connect (`CLAUDE_PROXY_OAUTH_*`, env only; issuer default `https://oauth.vocdoni.org`). Set ⇒ replaces the password: `/api/login` 404s, sign-in at `/auth/login` (`internal/webui/sso.go`, `vocauth` kit). `_ALLOWED_EMAILS` = the administrators (empty ⇒ every signed-in account, warned at start); `CLAUDE_PROXY_LOGIN_DOMAINS` (default `vocdoni.org`) = who may sign in at all. Unset ⇒ password login, the open-source default; `CLAUDE_PROXY_OAUTH_INSECURE=1` allows `http://` URLs and drops the `Secure` cookie attribute. Contract in `docs/WEBUI.md` |
 | `UI_SECURE_COOKIES` | _(empty)_ | Force `Secure` UI session cookies (`CLAUDE_PROXY_UI_SECURE_COOKIES`); auto-detected behind Traefik via `X-Forwarded-Proto` |
 | `PROMPT_RETENTION_DAYS` | `7` | Retain prompt/full-capture rows; `0` disables capture (`CLAUDE_PROXY_PROMPT_RETENTION_DAYS`) |
-| `CLIPROXY_API_KEY` | _(generated)_ | Private proxy-to-CLIProxyAPI API key; never sent to OpenAI |
-| `CLIPROXY_MANAGEMENT_KEY` | _(generated)_ | Server-side key for Codex OAuth/account management; never expose to browsers |
+| `CLIPROXY_API_KEY` | _(generated)_ | Private proxy-to-CLIProxyAPI API key; never sent to OpenAI (`CLAUDE_PROXY_CODEX_API_KEY` for a direct run) |
+| `CLIPROXY_MANAGEMENT_KEY` | _(generated)_ | Server-side key for Codex OAuth/account management; never expose to browsers (`CLAUDE_PROXY_CODEX_MANAGEMENT_KEY` for a direct run) |
 | `CLIPROXY_IMAGE` | pinned digest in `.env.example` | CLIProxyAPI sidecar image; upgrade deliberately and rerun Codex translation/tool/streaming tests |
+| `CLAUDIO_DEFAULT_LIMIT` | _(empty)_ | Usage limit for members created by their first `claudio proxy login`: the same arguments as `claude-proxy users limit`, e.g. `"--tokens 1M --window 24h"`; empty or `0` = unlimited |
 | `TLS_DOMAIN` | _(empty)_ | Set (with `TLS_EMAIL`) to enable Traefik + Let's Encrypt |
 | `TLS_EMAIL` | _(empty)_ | Required contact address when `TLS_DOMAIN` is set |
 | `TLS_CASERVER` | Let's Encrypt production | Use the staging directory while diagnosing certificate issuance |
@@ -986,6 +1015,8 @@ cat f.jsonl | make import-credentials  # Restore from backup
 
 Weights default: `max/team/enterprise=5`, `pro=1` (derived from subscription tier in the credential file).
 
+CLI equivalents live under `claude-proxy creds <import|add-key|set-endpoint|add-custom|update|export|import-bulk|list|usage|usage-history|disable|rm|refresh|set-weight>`.
+
 ## User Token Management (multi-user auth)
 
 Per-user named bearer tokens authenticate alongside `PROXY_AUTH_TOKEN`. Each forwarded request is attributed to a user in `request_log` for stats.
@@ -998,7 +1029,7 @@ make user-token ID=utok_xxx          # Print a user's bearer token
 make user-disable / user-enable / user-rm / user-refresh ID=utok_xxx
 ```
 
-CLI equivalents live under `claude-proxy users <create|list|stats|token|disable|enable|rm|refresh|limit|suggestions|subagents>`.
+CLI equivalents live under `claude-proxy users <create|list|stats|token|email|disable|enable|rm|refresh|limit|suggestions|subagents>`; `users email <id> <email>` sets a token's unique e-mail, which is how a claudio login finds an existing member.
 
 ### Blocking prompt suggestions per user
 
@@ -1122,7 +1153,7 @@ child row is created, inside the bind transaction:
 The anti-affinity pick excludes the **family's credentials** (`familyQuery`: the
 session row at any age, plus child rows seen in the last 15 minutes, a
 primary-key range `id >= F||'/' AND id < F||'0'` bound as Go strings) while
-another candidate keeps headroom `Room(5h) × Room(7d)^1.5 ≥ 0.25`; candidates
+another candidate keeps headroom `Score(1, 7d%) = Room(7d)^1.5 ≥ 0.25`; candidates
 below the floor are dropped, and with none left the ordinary pick runs.
 `account_bound` latches on a child row as on any binding. A child binding on a
 `limited` credential (retry_after in the future, not account-bound) moves to an
