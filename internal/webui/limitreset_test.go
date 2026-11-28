@@ -31,6 +31,9 @@ type claimReply struct {
 type fakeAnthropic struct {
 	mu            sync.Mutex
 	fiveHour      float64
+	sevenDay      float64
+	grants        string
+	cedarStatus   int
 	cedarCalls    int
 	usageCalls    int
 	claimBodies   []map[string]string
@@ -38,9 +41,12 @@ type fakeAnthropic struct {
 	profileStatus int
 }
 
+// defaultGrants offers one five-hour reset.
+const defaultGrants = `[{"id":"g1","label":"Reset","resets_left":1,"clears":["five_hour"],"type":"session"}]`
+
 func newFakeAnthropic(t *testing.T, fiveHour float64, replies ...claimReply) *fakeAnthropic {
 	t.Helper()
-	f := &fakeAnthropic{fiveHour: fiveHour, claimReplies: replies, profileStatus: http.StatusOK}
+	f := &fakeAnthropic{fiveHour: fiveHour, grants: defaultGrants, claimReplies: replies, profileStatus: http.StatusOK}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 
@@ -60,10 +66,15 @@ func (f *fakeAnthropic) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"organization":{"uuid":"org-1"}}`)
 	case r.URL.Path == "/api/oauth/usage" && r.URL.Query().Get("cedar_ember") == "1":
 		f.cedarCalls++
-		_, _ = io.WriteString(w, `{"cedar_ember":{"eligible":true,"grants":[{"id":"g1","label":"Reset","resets_left":1,"clears":["five_hour"],"type":"session"}]}}`)
+		if f.cedarStatus != 0 {
+			w.WriteHeader(f.cedarStatus)
+			_, _ = io.WriteString(w, "secret-echo")
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"cedar_ember":{"eligible":true,"grants":%s}}`, f.grants)
 	case r.URL.Path == "/api/oauth/usage":
 		f.usageCalls++
-		_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":%v},"seven_day":{"utilization":0}}`, f.fiveHour)
+		_, _ = fmt.Fprintf(w, `{"five_hour":{"utilization":%v},"seven_day":{"utilization":%v}}`, f.fiveHour, f.sevenDay)
 	case r.URL.Path == "/api/organizations/org-1/reset_rate_limits" && r.Method == http.MethodPost:
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]string
@@ -71,13 +82,19 @@ func (f *fakeAnthropic) serve(w http.ResponseWriter, r *http.Request) {
 		f.claimBodies = append(f.claimBodies, body)
 		reply := f.claimReplies[min(len(f.claimBodies), len(f.claimReplies))-1]
 		if reply.resets {
-			f.fiveHour = 0
+			f.fiveHour, f.sevenDay = 0, 0
 		}
 		w.WriteHeader(reply.status)
 		_, _ = io.WriteString(w, reply.body)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fakeAnthropic) setGrants(grants string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.grants = grants
 }
 
 func (f *fakeAnthropic) claims() []map[string]string {
@@ -98,12 +115,22 @@ var resetOK = claimReply{status: http.StatusOK, body: `{"result":"reset","resets
 // backdated so a later snapshot always sorts after it.
 func anthropicCred(t *testing.T, db *store.DB, fiveHour float64) *creds.Credential {
 	t.Helper()
+	return anthropicCredWindows(t, db, fiveHour, 0)
+}
+
+func anthropicCredWindows(t *testing.T, db *store.DB, fiveHour, sevenDay float64) *creds.Credential {
+	t.Helper()
 	ctx := context.Background()
 	c, err := creds.Insert(ctx, db, "main", "max", "access-tok", "refresh-tok", time.Now().Add(time.Hour), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveSnapshot(t, db, c.ID, fiveHour)
+	if err := usage.Save(ctx, db, c.ID, &usage.Response{
+		FiveHour: usage.Bucket{Utilization: &fiveHour},
+		SevenDay: usage.Bucket{Utilization: &sevenDay},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.ExecContext(ctx, `UPDATE usage_history SET captured_at = captured_at - 3600 WHERE credential_id=?`, c.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -325,5 +352,143 @@ func TestLimitResetRequestIDReusedAfterError(t *testing.T) {
 	claims = f.claims()
 	if len(claims) != 3 || claims[2]["request_id"] == claims[0]["request_id"] {
 		t.Fatalf("settled claim reused its key: %v", claims)
+	}
+}
+
+func TestLimitResetBothWindowsNeedAGrantClearingBoth(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	f := newFakeAnthropic(t, 100, resetOK)
+	f.mu.Lock()
+	f.sevenDay = 100
+	f.mu.Unlock()
+	c := anthropicCredWindows(t, db, 100, 100)
+
+	// The default grant clears five_hour only: spending it would not unblock.
+	w := do(t, h, http.MethodGet, resetPath(c.ID), "", cookie)
+	if v := decodeView(t, w); v.Available || v.Reason != "no grant clears five_hour+seven_day" || v.SaturatedWindow != "five_hour+seven_day" {
+		t.Fatalf("GET view %+v", v)
+	}
+	w = do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"g1"}`, cookie)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	if len(f.claims()) != 0 {
+		t.Fatalf("claimed a five-hour grant with seven_day still saturated")
+	}
+}
+
+func TestLimitResetSevenDayOnlyUsesGivesBackWeekly(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	f := newFakeAnthropic(t, 40, resetOK)
+	f.setGrants(`[{"id":"g2","label":"Weekly","resets_left":1,"gives_back_weekly":true,"type":"weekly"}]`)
+	f.mu.Lock()
+	f.sevenDay = 100
+	f.mu.Unlock()
+	c := anthropicCredWindows(t, db, 40, 100)
+
+	w := do(t, h, http.MethodGet, resetPath(c.ID), "", cookie)
+	if v := decodeView(t, w); !v.Available || v.SaturatedWindow != "seven_day" || v.Grant == nil || v.Grant.ID != "g2" {
+		t.Fatalf("GET view %s", w.Body.String())
+	}
+	w = do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"g2"}`, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	if claims := f.claims(); len(claims) != 1 || claims[0]["grant_id"] != "g2" {
+		t.Fatalf("claims %v", claims)
+	}
+}
+
+func TestLimitResetGrantNotOfferedIsRefusedWithoutClaim(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	f := newFakeAnthropic(t, 100, resetOK)
+	c := anthropicCred(t, db, 100)
+
+	w := do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"nope"}`, cookie)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	if v := decodeView(t, w); v.Available || v.Reason != "grant not offered" {
+		t.Fatalf("refusal %s", w.Body.String())
+	}
+	if len(f.claims()) != 0 {
+		t.Fatal("claimed a grant that is not offered")
+	}
+}
+
+func TestLimitResetUnknownResultKeepsRequestIDOpen(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	f := newFakeAnthropic(t, 100,
+		claimReply{status: http.StatusOK, body: `{"result":"something_new"}`},
+		resetOK,
+	)
+	c := anthropicCred(t, db, 100)
+
+	if w := do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"g1"}`, cookie); w.Code != http.StatusOK {
+		t.Fatalf("first POST: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"g1"}`, cookie); w.Code != http.StatusOK {
+		t.Fatalf("retry POST: %d %s", w.Code, w.Body.String())
+	}
+	claims := f.claims()
+	if len(claims) != 2 || claims[0]["request_id"] == "" || claims[0]["request_id"] != claims[1]["request_id"] {
+		t.Fatalf("claims %v: unknown result must keep its request_id", claims)
+	}
+}
+
+func TestLimitResetUnknownCredentialTakesNoLock(t *testing.T) {
+	_, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	newFakeAnthropic(t, 100)
+	for range 3 {
+		if w := do(t, h, http.MethodPost, resetPath("cred_missing"), `{"grant_id":"g1"}`, cookie); w.Code != http.StatusNotFound {
+			t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if n := len(h.(*Server).resets.locks); n != 0 {
+		t.Fatalf("%d lock entries for unknown credentials", n)
+	}
+}
+
+func TestLimitResetDoesNotEchoUpstreamErrors(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	f := newFakeAnthropic(t, 100)
+	f.mu.Lock()
+	f.cedarStatus = http.StatusInternalServerError
+	f.mu.Unlock()
+	c := anthropicCred(t, db, 100)
+
+	w := do(t, h, http.MethodGet, resetPath(c.ID), "", cookie)
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "secret-echo") {
+		t.Fatalf("GET: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLimitResetHealDoesNotCountSuccess(t *testing.T) {
+	db, h := newTestServer(t)
+	cookie := loginCookie(t, h)
+	newFakeAnthropic(t, 100, resetOK)
+	c := anthropicCred(t, db, 100)
+	if err := creds.MarkLimited(context.Background(), db, c.ID, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	before, err := creds.Get(context.Background(), db, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := do(t, h, http.MethodPost, resetPath(c.ID), `{"grant_id":"g1"}`, cookie); w.Code != http.StatusOK {
+		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
+	}
+	after, err := creds.Get(context.Background(), db, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != creds.StatusActive || after.SuccessCount != before.SuccessCount || after.LastSuccessAt != before.LastSuccessAt {
+		t.Fatalf("heal inflated counters: before %+v after %+v", before, after)
 	}
 }

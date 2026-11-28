@@ -535,6 +535,14 @@ func MarkSuccess(ctx context.Context, db *store.DB, id string) error {
 	return err
 }
 
+// HealLimited returns a limited credential to active and clears its retry time.
+// Success counters are left alone, unlike MarkSuccess.
+func HealLimited(ctx context.Context, db *store.DB, id string) error {
+	_, err := db.ExecContext(ctx, `
+		UPDATE credentials SET status='active', retry_after=NULL WHERE id=? AND status='limited'`, id)
+	return err
+}
+
 // MarkRequest increments request_count and updates last_request_at. Called
 // before forwarding so we count attempts (including ones that fail).
 func MarkRequest(ctx context.Context, db *store.DB, id string) error {

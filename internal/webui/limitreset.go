@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,9 +147,8 @@ type limitResetGrant struct {
 	EndsAt     *string `json:"ends_at"`
 }
 
-// limitResetView is the body of GET and of a refused POST. Available false
-// carries a Reason; the grant, cooldown and weekly fields appear only when the
-// reset status was read.
+// limitResetView is the body of GET and of a refused POST. Grant is set only
+// when one is offered; SaturatedWindow joins the windows with "+".
 type limitResetView struct {
 	Available       bool             `json:"available"`
 	Reason          string           `json:"reason,omitempty"`
@@ -157,51 +158,65 @@ type limitResetView struct {
 	WeeklyResetsAt  *string          `json:"weekly_resets_at,omitempty"`
 }
 
-// saturatedWindow names the window that blocks requests, five_hour first, or
-// "" when the latest snapshot has neither at 100%.
-func saturatedWindow(snap *usage.Snapshot) string {
-	switch {
-	case snap == nil:
-		return ""
-	case snap.FiveHourPct >= 100:
-		return "five_hour"
-	case snap.SevenDayPct >= 100:
-		return "seven_day"
-	}
-	return ""
+// finalResults are the claim outcomes that end an attempt. Any other result
+// keeps its request_id open for a retry.
+var finalResults = map[string]bool{
+	"reset": true, "already_used": true, "not_limited": true,
+	"cooldown": true, "ineligible": true,
 }
 
-// resetCredential loads the credential and the window that needs clearing. It
-// returns a non-empty reason when no reset can apply, without any upstream call.
-func (s *Server) resetCredential(ctx context.Context, id string) (c *creds.Credential, window, reason string, err error) {
-	c, err = creds.Get(ctx, s.db, id)
-	if err != nil {
-		return nil, "", "", err
+// saturatedWindows lists the windows at 100% in snap, five_hour first. A
+// credential serves again only once every one of them is cleared.
+func saturatedWindows(snap *usage.Snapshot) []string {
+	var out []string
+	if snap.FiveHourPct >= 100 {
+		out = append(out, "five_hour")
 	}
+	if snap.SevenDayPct >= 100 {
+		out = append(out, "seven_day")
+	}
+	return out
+}
+
+// resetWindows returns the windows a reset must clear, or a reason no reset
+// can apply, without any upstream call.
+func (s *Server) resetWindows(ctx context.Context, c *creds.Credential) ([]string, string, error) {
 	if c.Provider != provider.Anthropic {
-		return c, "", "unsupported", nil
+		return nil, "unsupported", nil
 	}
-	snap, err := usage.LastSnapshot(ctx, s.db, id)
+	snap, err := usage.LastSnapshot(ctx, s.db, c.ID)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	if snap == nil || !pool.Saturated(snap.FiveHourPct, snap.SevenDayPct) {
-		return c, "", "not_saturated", nil
+		return nil, "not_saturated", nil
 	}
-	return c, saturatedWindow(snap), "", nil
+	return saturatedWindows(snap), "", nil
 }
 
-// viewFrom builds the response for a status read for window. The grant is
-// the one Pick chooses, or nil with the reason it cannot be spent.
-func viewFrom(st *usage.ResetStatus, window string, now time.Time) limitResetView {
-	g, reason := st.Pick(window, now)
-	v := limitResetView{CooldownUntil: st.CooldownUntil, WeeklyResetsAt: st.WeeklyResetsAt}
-	if g == nil {
-		v.Reason = reason
-		return v
+// refusedView is the body for a state that offers no grant: the reason, plus
+// the cooldown and weekly times when the status was read.
+func refusedView(st *usage.ResetStatus, windows []string, reason string) limitResetView {
+	v := limitResetView{Reason: reason}
+	if st != nil {
+		v.CooldownUntil = st.CooldownUntil
+		v.WeeklyResetsAt = st.WeeklyResetsAt
 	}
+	if len(windows) > 0 {
+		v.SaturatedWindow = strings.Join(windows, "+")
+	}
+	return v
+}
+
+// viewFrom builds the GET response: the grant Pick chooses, or the reason
+// there is none.
+func viewFrom(st *usage.ResetStatus, windows []string, now time.Time) limitResetView {
+	g, reason := st.Pick(windows, now)
+	if g == nil {
+		return refusedView(st, windows, reason)
+	}
+	v := refusedView(st, windows, "")
 	v.Available = true
-	v.SaturatedWindow = window
 	v.Grant = &limitResetGrant{
 		ID: g.ID, Label: g.Label, Kind: g.Type,
 		ResetsLeft: g.ResetsLeft, EndsAt: g.EndsAt,
@@ -212,16 +227,21 @@ func viewFrom(st *usage.ResetStatus, window string, now time.Time) limitResetVie
 // handleLimitResetGet answers GET /api/credentials/{id}/limit-reset.
 func (s *Server) handleLimitResetGet(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
-	now := time.Now()
-	c, window, reason, err := s.resetCredential(ctx, id)
+	c, err := creds.Get(ctx, s.db, id)
+	if err != nil {
+		writeCredErr(w, err)
+		return
+	}
+	windows, reason, err := s.resetWindows(ctx, c)
 	if err != nil {
 		writeCredErr(w, err)
 		return
 	}
 	if reason != "" {
-		writeJSON(w, limitResetView{Reason: reason})
+		writeJSON(w, refusedView(nil, nil, reason))
 		return
 	}
+	now := time.Now()
 	st, ok := s.resets.cachedStatus(id, now)
 	if !ok {
 		st, err = usage.FetchResetStatus(ctx, limitResetClient, c.AccessToken)
@@ -231,13 +251,12 @@ func (s *Server) handleLimitResetGet(w http.ResponseWriter, r *http.Request, id 
 		}
 		s.resets.storeStatus(id, st, now)
 	}
-	writeJSON(w, viewFrom(st, window, now))
+	writeJSON(w, viewFrom(st, windows, now))
 }
 
 // handleLimitResetPost answers POST /api/credentials/{id}/limit-reset with
-// {"grant_id": "..."}. A claim is sent only if the window is still saturated
-// and the chosen grant is still offered; both are checked under the
-// credential's lock, after any claim in progress has finished.
+// {"grant_id": "..."}. The window and the grant are checked again under the
+// credential's lock, so concurrent POSTs send at most one claim.
 func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id string) {
 	var body struct {
 		GrantID string `json:"grant_id"`
@@ -251,17 +270,28 @@ func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	ctx := r.Context()
+	// Existence first, so unknown ids never get a lock entry.
+	if _, err := creds.Get(ctx, s.db, id); err != nil {
+		writeCredErr(w, err)
+		return
+	}
 	lock := s.resets.lockFor(id)
 	lock.Lock()
 	defer lock.Unlock()
 
-	c, window, reason, err := s.resetCredential(ctx, id)
+	// Read again under the lock: a refresh may have replaced the token.
+	c, err := creds.Get(ctx, s.db, id)
+	if err != nil {
+		writeCredErr(w, err)
+		return
+	}
+	windows, reason, err := s.resetWindows(ctx, c)
 	if err != nil {
 		writeCredErr(w, err)
 		return
 	}
 	if reason != "" {
-		writeRefusedReset(w, limitResetView{Reason: reason})
+		writeRefusedReset(w, refusedView(nil, nil, reason))
 		return
 	}
 	now := time.Now()
@@ -271,8 +301,8 @@ func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	s.resets.storeStatus(id, st, now)
-	if _, refusal := st.PickGrant(body.GrantID, window, now); refusal != "" {
-		writeRefusedReset(w, viewFrom(st, window, now))
+	if _, refusal := st.PickGrant(body.GrantID, windows, now); refusal != "" {
+		writeRefusedReset(w, refusedView(st, windows, refusal))
 		return
 	}
 
@@ -286,8 +316,8 @@ func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// The claim completes even if the browser goes away: a grant Anthropic
-	// has spent must not be left without its result.
+	// Finish even if the browser goes away: a grant Anthropic spent must not
+	// be left without its result.
 	claimCtx := context.WithoutCancel(ctx)
 	res, err := usage.ClaimReset(claimCtx, limitResetClient, c.AccessToken, orgID, body.GrantID, requestID)
 	if err != nil {
@@ -295,11 +325,10 @@ func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	switch res.Result {
-	case "unavailable", "rate_limited", "auth_error":
-		s.resets.keepOpen(id, body.GrantID, requestID, time.Now())
-	default:
+	if finalResults[res.Result] {
 		s.resets.settle(id, body.GrantID)
+	} else {
+		s.resets.keepOpen(id, body.GrantID, requestID, time.Now())
 	}
 	if res.Result == "reset" {
 		s.afterReset(claimCtx, c)
@@ -307,22 +336,24 @@ func (s *Server) handleLimitResetPost(w http.ResponseWriter, r *http.Request, id
 	writeJSON(w, res)
 }
 
-// afterReset records the outcome of a successful reset straight away: the
-// window is no longer saturated, so the pool must see a fresh snapshot and a
-// limited credential must serve again. The next GET must not show the old
-// status either.
+// afterReset makes a successful reset visible at once: the status cache is
+// dropped, a limited credential serves again, and the pool gets a fresh snapshot.
 func (s *Server) afterReset(ctx context.Context, c *creds.Credential) {
 	s.resets.dropStatus(c.ID)
-	if c.Status == creds.StatusLimited {
-		_ = creds.MarkSuccess(ctx, s.db, c.ID)
+	if err := creds.HealLimited(ctx, s.db, c.ID); err != nil {
+		slog.Warn("limit reset: heal credential", "cred", c.ID, "err", err)
 	}
-	if r, err := usage.Fetch(ctx, limitResetClient, c.AccessToken); err == nil {
-		_ = usage.Save(ctx, s.db, c.ID, r)
+	snap, err := usage.Fetch(ctx, limitResetClient, c.AccessToken)
+	if err == nil {
+		err = usage.Save(ctx, s.db, c.ID, snap)
+	}
+	if err != nil {
+		slog.Warn("limit reset: refresh usage snapshot", "cred", c.ID, "err", err)
 	}
 }
 
-// writeRefusedReset answers a POST that sent no claim. The 409 says the
-// request conflicts with the credential's current state, not that it is malformed.
+// writeRefusedReset answers a POST that sent no claim. The 409 reports a state
+// conflict, not a malformed request.
 func writeRefusedReset(w http.ResponseWriter, v limitResetView) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusConflict)
