@@ -2,6 +2,7 @@ package creds
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,4 +42,44 @@ func CheckToken(ctx context.Context, accessToken string) error {
 		return ErrTokenRejected
 	}
 	return fmt.Errorf("profile check: unexpected status %d", resp.StatusCode)
+}
+
+// OrgUUID returns the organization id that /api/oauth/profile reports for
+// accessToken. Anthropic's per-organization routes are scoped to it. client
+// must not follow redirects.
+func OrgUUID(ctx context.Context, client *http.Client, accessToken string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ProfileURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("profile: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenBody))
+	if err != nil {
+		return "", fmt.Errorf("profile: %w", err)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return "", ErrTokenRejected
+	default:
+		return "", fmt.Errorf("profile: unexpected status %d", resp.StatusCode)
+	}
+	var p struct {
+		Organization struct {
+			UUID string `json:"uuid"`
+		} `json:"organization"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		return "", fmt.Errorf("profile decode: %w", err)
+	}
+	if p.Organization.UUID == "" {
+		return "", errors.New("profile: no organization uuid")
+	}
+	return p.Organization.UUID, nil
 }

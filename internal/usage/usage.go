@@ -125,10 +125,14 @@ type Snapshot struct {
 	SevenDayScopedLabel string
 }
 
+// BaseURL is the Anthropic API origin the usage calls go to. A var so tests
+// can point it at a fake server.
+var BaseURL = "https://api.anthropic.com"
+
 // Fetch calls GET https://api.anthropic.com/api/oauth/usage for one access token.
 func Fetch(ctx context.Context, client *http.Client, accessToken string) (*Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://api.anthropic.com/api/oauth/usage", nil)
+		BaseURL+"/api/oauth/usage", nil)
 	if err != nil {
 		return nil, err
 	}
