@@ -47,6 +47,34 @@ const GEMINI_ACCOUNTS = [
 const SIDECAR_ACCOUNTS = { codex: CODEX_ACCOUNTS, gemini: GEMINI_ACCOUNTS };
 const sidecarOAuthPolls = { codex: 0, gemini: 0 };
 
+// Rate-limit reset (GET/POST /credentials/{id}/limit-reset). cred_ck88 is
+// offered one session grant; cred_dz17 is saturated but in cooldown. A claim
+// is per session: it clears the five-hour window, so the card stops being
+// saturated and a second claim answers already_used.
+const RESET_GRANT = { cred_ck88: { id: "grant_session_1", label: "Session reset", kind: "session", ends_in: 3 * 86400 } };
+const RESET_COOLDOWN = { cred_dz17: 1800 };
+const resetsLeft = new Map([["cred_ck88", 1]]);
+const resetClaimed = new Set();
+
+// Mirrors viewFrom/refusedView in limitreset.go. Saturation is read from the
+// rows /usage/current serves, so the reset offer never disagrees with the card.
+function limitResetView(c) {
+  if (providerOf(c) !== "anthropic") return { available: false, reason: "unsupported" };
+  const row = DB["/usage/current"]().find((r) => r.credential_id === c.id);
+  if (!row?.selection.saturated) return { available: false, reason: "not_saturated" };
+  const windows = [row.five_hour.pct >= 100 && "five_hour", row.seven_day.pct >= 100 && "seven_day"].filter(Boolean).join("+");
+  if (RESET_COOLDOWN[c.id]) {
+    return { available: false, reason: "cooldown", saturated_window: windows,
+      cooldown_until: new Date(Date.now() + RESET_COOLDOWN[c.id] * 1000).toISOString() };
+  }
+  const grant = RESET_GRANT[c.id];
+  const left = resetsLeft.get(c.id) ?? 0;
+  if (!grant || left <= 0) return { available: false, reason: "no resets left", saturated_window: windows };
+  return { available: true, saturated_window: windows,
+    grant: { id: grant.id, label: grant.label, kind: grant.kind, resets_left: left,
+      ends_at: new Date(Date.now() + grant.ends_in * 1000).toISOString() } };
+}
+
 // Mirrors internal/provider: only Anthropic publishes a utilization API.
 const providerOf = (c) => c.provider || "anthropic";
 const MOCK_ENDPOINTS = {
@@ -524,7 +552,7 @@ const DB = {
   "/usage/current": () => {
     // Trailing 0s are the GLM key: providers with no usage API report no
     // percentages at all, and the frontend hides the meters for them.
-    const fives = [72, 41, 100, 18, 0, 0];
+    const fives = [72, 41, 100, 100, 0, 0];
     // Team seats publish no general weekly limit: the usage API returns
     // seven_day: null, which the server reports as `unreported`.
     const sevens = [58, 0, 92, 22, 0, 0];
@@ -534,7 +562,7 @@ const DB = {
     // urgency = max(0, room_7d / remaining_fraction_7d − 1). Disabled creds and
     // saturated snapshots (≥100% on either window) are excluded from the share.
     const rows = CREDS.map((c, i) => {
-      const five = fives[i] ?? 0, seven = sevens[i] ?? 0;
+      const five = resetClaimed.has(c.id) ? 0 : (fives[i] ?? 0), seven = sevens[i] ?? 0;
       const room5 = Math.max(0, 1 - five / 100);
       const room7 = Math.max(0, 1 - seven / 100);
       const saturated = five >= 100 || seven >= 100;
@@ -1006,6 +1034,21 @@ window.fetch = async (input, init = {}) => {
       c.models = out;
       return json({ ok: true, id: c.id, models: out });
     }
+    const lrm = path.match(/^\/credentials\/([^/]+)\/limit-reset$/);
+    if (lrm && method === "POST") {
+      const c = CREDS.find((x) => x.id === decodeURIComponent(lrm[1]));
+      if (!c) return json({ error: "not found" }, 404);
+      const b = JSON.parse(init.body || "{}");
+      if (!/^[a-z0-9_-]{1,40}$/.test(b.grant_id || "")) return json({ error: "grant_id must be 1-40 characters of [a-z0-9_-]" }, 400);
+      const grant = RESET_GRANT[c.id];
+      if (grant && resetClaimed.has(c.id) && b.grant_id === grant.id) return json({ result: "already_used", resets_left: resetsLeft.get(c.id) ?? 0 });
+      const view = limitResetView(c);
+      if (!view.available) return json(view, 409);
+      if (view.grant.id !== b.grant_id) return json({ available: false, reason: "grant not offered" }, 409);
+      resetClaimed.add(c.id);
+      resetsLeft.set(c.id, view.grant.resets_left - 1);
+      return json({ result: "reset", resets_left: resetsLeft.get(c.id), cleared: ["five_hour"] });
+    }
     const epm = path.match(/^\/credentials\/([^/]+)\/endpoint$/);
     if (epm && method === "POST") {
       const b = JSON.parse(init.body || "{}");
@@ -1177,6 +1220,13 @@ window.fetch = async (input, init = {}) => {
       }), extra));
     }
     return json(envelope(meta.messages, u.searchParams, 20, (i) => messageRow(ref.user, ref.index, i), extra));
+  }
+
+  // Rate-limit reset status: mirrors viewFrom/refusedView in limitreset.go.
+  const lrg = path.match(/^\/credentials\/([^/]+)\/limit-reset$/);
+  if (lrg) {
+    const c = CREDS.find((x) => x.id === decodeURIComponent(lrg[1]));
+    return c ? json(limitResetView(c)) : json({ error: "not found" }, 404);
   }
 
   const handler = DB[path];
