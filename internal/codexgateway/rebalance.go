@@ -74,10 +74,19 @@ func parseFloatSignal(m map[string]string, k string) float64 {
 	return f
 }
 
-// AccountScore is the effective selection score for one Codex account, using
-// the same math the Anthropic pool uses per pick.
+// AccountScore is the effective selection score for one sidecar account,
+// using the same math the Anthropic pool uses per pick: the 7-day window, as
+// for a Codex plan. An account that publishes no 7-day window is weighed by
+// its 5-hour one, because that is its only quota: Gemini reports a single
+// bucket, which parseGeminiQuota maps onto five_hour.
 func AccountScore(baseWeight int, q CodexQuota, now time.Time) float64 {
 	q = q.Current(now)
+	if !q.HasSevenDay {
+		if baseWeight < 1 {
+			baseWeight = 1
+		}
+		return float64(baseWeight) * pool.Room(q.FiveHourPct)
+	}
 	return pool.EffectiveScore(baseWeight, q.SevenDayPct, q.SevenDayResets, now)
 }
 

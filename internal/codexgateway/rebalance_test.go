@@ -1,6 +1,7 @@
 package codexgateway
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -135,6 +136,46 @@ func TestEffectiveWeightsUsesBaseWeightInScore(t *testing.T) {
 	want := int64(effectiveWeightMax / 5)
 	if got["small"] != want && got["small"] != want+1 {
 		t.Fatalf("small should be ~1/5 of big; got small=%d big=%d", got["small"], got["big"])
+	}
+}
+
+// Gemini reports one quota bucket, which parseGeminiQuota maps onto the
+// 5-hour slot; it has no 7-day window. An account without a weekly window
+// must be weighed by the window it does publish: from 7249548 (2026-11-16)
+// the score read only the 7-day one, so every Gemini account scored its base
+// weight and a spent account kept its full share.
+func TestAccountScoreWeighsFiveHourWithoutWeeklyWindow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	for _, c := range []struct {
+		pct  float64
+		want float64
+	}{{0, 5}, {40, 3}, {100, 0}} {
+		q := CodexQuota{HasSignals: true, HasFiveHour: true, FiveHourPct: c.pct, FiveHourResets: now.Unix() + 3600}
+		if got := AccountScore(5, q, now); math.Abs(got-c.want) > 1e-9 {
+			t.Errorf("5-hour-only quota at %.0f%%: score %v, want %v", c.pct, got, c.want)
+		}
+	}
+}
+
+func TestEffectiveWeightsFollowsQuotaWithoutWeeklyWindow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	quota := func(pct float64) CodexQuota {
+		return CodexQuota{HasSignals: true, HasFiveHour: true, FiveHourPct: pct, FiveHourResets: now.Unix() + 3600}
+	}
+	accounts := []Account{
+		{Name: "fresh", Quota: quota(10)},
+		{Name: "low", Quota: quota(90)},
+		{Name: "spent", Quota: quota(100)},
+	}
+	got := EffectiveWeights(accounts, map[string]int64{"fresh": 1, "low": 1, "spent": 1}, now)
+	if got["fresh"] != effectiveWeightMax {
+		t.Fatalf("fresh should get max weight; got %d", got["fresh"])
+	}
+	if want := int64(math.Round(effectiveWeightMax * 0.1 / 0.9)); got["low"] != want {
+		t.Fatalf("low should get about a ninth of fresh; got %d, want %d", got["low"], want)
+	}
+	if got["spent"] != 1 {
+		t.Fatalf("spent should floor to 1; got %d", got["spent"])
 	}
 }
 
