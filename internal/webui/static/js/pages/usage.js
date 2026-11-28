@@ -233,7 +233,7 @@ function selectionRow(sel) {
     el("span", { class: "sub-card__sel-lbl", text: saturated ? "excluded from new sessions" : "selection share" }),
     el("span", { class: "sub-card__sel-val", text: saturated ? "0%" : share }),
     scoreText ? el("span", { class: "sub-card__sel-score", text: scoreText,
-      title: "weight × room_7d^1.5 × (1 + urgency); the 5-hour window only excludes a credential at 100%; urgency = room_7d ÷ remaining share of the 7-day window − 1 (0 when on pace)" }) : null,
+      title: "weight × room_7d^1.5 × (1 + urgency); the 5-hour window only excludes a credential at 100%, except for an account with no weekly window (Gemini), which is weighed by it: weight × room_5h; urgency = room_7d ÷ remaining share of the 7-day window − 1 (0 when on pace)" }) : null,
   ]);
 }
 
