@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/p4u/claude-proxy/internal/provider"
 )
 
 func logEntry(t *testing.T, logs []byte, message string) map[string]any {
@@ -137,7 +139,7 @@ func TestUpstreamErrorTypeIsBoundedAndSanitized(t *testing.T) {
 		{"gzip expansion cap", "gzip", gzipBytes(t, []byte(`{"error":{"message":"`+strings.Repeat("x", errorBodyCap)+`","type":"rate_limit_error"}}`)), "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := upstreamErrorType(tc.body, tc.encoding); got != tc.want {
+			if got := parseUpstreamError(provider.Anthropic, http.StatusTooManyRequests, tc.body, tc.encoding).errorType; got != tc.want {
 				t.Errorf("error type = %q, want %q", got, tc.want)
 			}
 		})

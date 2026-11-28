@@ -434,7 +434,7 @@ func (p *Poller) poll(ctx context.Context) {
 		if !provider.Get(c.Provider).PollsUsage {
 			continue
 		}
-		if c.Status == creds.StatusDisabled || c.Status == creds.StatusRevoked {
+		if c.Status == creds.StatusDisabled || c.Status == creds.StatusRevoked || c.Status == creds.StatusSuspended {
 			continue
 		}
 		r, err := Fetch(ctx, p.client, c.AccessToken)

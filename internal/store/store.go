@@ -114,6 +114,14 @@ func Open(path string) (*DB, error) {
 		// Login refresh deadline in Unix seconds. The default 0 means unknown,
 		// which is what every row that predates the column reads as.
 		`ALTER TABLE credentials ADD COLUMN refresh_expires_at INTEGER NOT NULL DEFAULT 0`,
+		// Account-level suspension (creds.RecordError). status_reason is a fixed
+		// proxy phrase, never an upstream message; the streak counts consecutive
+		// counted errors of one kind, persisted so a restart does not reset it.
+		`ALTER TABLE credentials ADD COLUMN status_reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE credentials ADD COLUMN status_since INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE credentials ADD COLUMN error_streak INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE credentials ADD COLUMN error_streak_kind TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE credentials ADD COLUMN error_streak_since INTEGER NOT NULL DEFAULT 0`,
 		// Subagent spreading is on by default; the DEFAULT turns it on for
 		// every user that predates the column.
 		`ALTER TABLE user_tokens ADD COLUMN spread_subagents INTEGER NOT NULL DEFAULT 1`,

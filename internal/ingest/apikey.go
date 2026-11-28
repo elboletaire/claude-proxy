@@ -187,7 +187,7 @@ func UpdateKeyEndpoint(ctx context.Context, db *store.DB, id, endpoint string) (
 	// rejections is stale. Heal it rather than leaving a working credential
 	// parked outside the selection pool.
 	switch c.Status {
-	case creds.StatusRevoked, creds.StatusExpired, creds.StatusLimited:
+	case creds.StatusRevoked, creds.StatusExpired, creds.StatusLimited, creds.StatusSuspended:
 		if err := creds.SetStatus(ctx, db, id, creds.StatusActive); err != nil {
 			return nil, err
 		}

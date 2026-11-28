@@ -31,6 +31,7 @@ type fake401 struct {
 	profileStatus int    // profile endpoint status
 	tokenStatus   int    // 0 answers 200 with sk-ant-oat-refreshed
 	onStale       func() // runs before a stale-token 401
+	body          string // stale-token 401 body; empty means upstream401Body
 }
 
 // logLines is a goroutine-safe log sink.
@@ -94,6 +95,10 @@ func setup401(t *testing.T, f *fake401) (*Handler, *creds.Credential, *store.DB,
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Upstream-Marker", "relayed")
 			w.WriteHeader(http.StatusUnauthorized)
+			if f.body != "" {
+				fmt.Fprint(w, f.body)
+				return
+			}
 			fmt.Fprint(w, upstream401Body)
 		}
 	}))

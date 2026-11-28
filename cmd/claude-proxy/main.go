@@ -65,6 +65,7 @@ Usage:
   claude-proxy creds usage [<id>]
   claude-proxy creds usage-history [--period 1h|6h|24h|7d|30d] [<id>]
   claude-proxy creds disable <id>
+  claude-proxy creds enable <id>      # also lifts an automatic suspension
   claude-proxy creds rm <id>
   claude-proxy creds refresh <id>
   claude-proxy creds set-weight <id> <weight>
@@ -418,7 +419,7 @@ func runTUI(args []string) {
 
 func runCreds(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "creds: missing subcommand (import|add-key|add-custom|set-endpoint|update|export|import-bulk|list|usage|usage-history|disable|rm|refresh|set-weight)")
+		fmt.Fprintln(os.Stderr, "creds: missing subcommand (import|add-key|add-custom|set-endpoint|update|export|import-bulk|list|usage|usage-history|disable|enable|rm|refresh|set-weight)")
 		os.Exit(2)
 	}
 	ctx := context.Background()
@@ -445,6 +446,8 @@ func runCreds(args []string) {
 		credsUsageHistory(ctx, args[1:])
 	case "disable":
 		credsDisable(ctx, args[1:])
+	case "enable":
+		credsEnable(ctx, args[1:])
 	case "rm":
 		credsRm(ctx, args[1:])
 	case "refresh":
@@ -708,6 +711,9 @@ func printCreds(ctx context.Context, db *store.DB, w io.Writer) error {
 			c.ID, provider.Get(c.Provider).ID, c.Label, c.SubscriptionType, c.Weight, string(c.Status),
 			expires, loginEnds, refreshUntil,
 			c.RequestCount, c.SuccessCount, c.ErrorCount, lastReq)
+		if c.Status == creds.StatusSuspended {
+			fmt.Fprintf(w, "  ↳ suspended %s: %s\n", c.StatusSince.Format(time.RFC3339), c.StatusReason)
+		}
 	}
 	return nil
 }
@@ -727,6 +733,25 @@ func credsDisable(ctx context.Context, args []string) {
 		os.Exit(1)
 	}
 	fmt.Println("disabled", args[0])
+}
+
+// credsEnable sets a credential back to active. It clears an automatic
+// suspension too, which is the only way one ends short of a successful request.
+func credsEnable(ctx context.Context, args []string) {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "creds enable <id>")
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("creds enable", flag.ExitOnError)
+	dbPath := fs.String("db", "./proxy.db", "sqlite database path")
+	_ = fs.Parse(args[1:])
+	db := openDB(*dbPath)
+	defer db.Close()
+	if err := creds.SetStatus(ctx, db, args[0], creds.StatusActive); err != nil {
+		fmt.Fprintf(os.Stderr, "enable: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("enabled", args[0])
 }
 
 func credsRm(ctx context.Context, args []string) {

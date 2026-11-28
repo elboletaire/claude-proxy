@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,6 +50,10 @@ type Handler struct {
 	// Anthropic pins. Emergency failover is independent of this setting.
 	RebalanceSessions bool
 
+	// Suspend sets when repeated account-level upstream errors suspend a
+	// credential (see noteUpstreamError). New sets creds.DefaultSuspendPolicy.
+	Suspend creds.SuspendPolicy
+
 	// Sidecar, when set, supplies display names and context sizes for the
 	// CLIProxyAPI-backed providers' GET /v1/models rows (see
 	// enrichFromSidecar). Optional: without it those rows are named by ID.
@@ -73,6 +78,7 @@ func New(db *store.DB, p *pool.Pool, r *creds.Refresher, log *slog.Logger) *Hand
 		},
 		Augment1M:         true,
 		RebalanceSessions: true,
+		Suspend:           creds.DefaultSuspendPolicy,
 		Sessions:          sessionbind.New(sessionbind.DefaultCapacity),
 	}
 }
@@ -300,30 +306,119 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const errorBodyCap = 4096
 
-// upstreamErrorType extracts only a bounded, recognized error type. Messages
-// can contain prompts or credential material; neither they nor arbitrary
-// upstream-provided type strings belong in diagnostic logs.
-func upstreamErrorType(raw []byte, encoding string) string {
-	if isGzip(encoding) {
-		zr, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return "unknown"
-		}
-		defer zr.Close()
-		raw, err = io.ReadAll(io.LimitReader(zr, errorBodyCap))
-		if err != nil {
-			return "unknown"
-		}
-	}
-	var body struct {
+// upstreamError is what forward keeps from a failed upstream response. The
+// message is matched here and then dropped: it can carry prompts or credential
+// material, so only the bounded type and the classification leave this file.
+type upstreamError struct {
+	errorType     string // bounded, safe to log
+	modelScoped   bool   // a 403 about one model, not about the account
+	accountCode   string // provider.AccountFailure code, when the account itself is refused
+	accountReason string
+}
+
+// modelScopedMarkers name a 403 that refuses one model rather than the account.
+var modelScopedMarkers = []string{"model:", "model_access_suspended", "is suspended for this organization"}
+
+// parseUpstreamError classifies an upstream error body. encoding is the
+// response's Content-Encoding, since the body may be gzip-compressed.
+func parseUpstreamError(p provider.ID, status int, raw []byte, encoding string) upstreamError {
+	body := decodeErrorBody(raw, encoding)
+	var parsed struct {
 		Error struct {
-			Type string `json:"type"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return "unknown"
+	out := upstreamError{errorType: "unknown"}
+	if json.Unmarshal(body, &parsed) == nil {
+		out.errorType = safeErrorType(parsed.Error.Type)
 	}
-	return safeErrorType(body.Error.Type)
+	if status == http.StatusForbidden {
+		for _, m := range modelScopedMarkers {
+			if strings.Contains(parsed.Error.Message, m) {
+				out.modelScoped = true
+			}
+		}
+	}
+	if code, reason, ok := provider.AccountFailure(p, status, body); ok {
+		out.accountCode, out.accountReason = code, reason
+	}
+	return out
+}
+
+// decodeErrorBody inflates a gzip error body. The capture is size-capped, so
+// a long body can end mid-stream; whatever decoded before that is kept.
+func decodeErrorBody(raw []byte, encoding string) []byte {
+	if !isGzip(encoding) {
+		return raw
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	defer zr.Close()
+	out, _ := io.ReadAll(io.LimitReader(zr, errorBodyCap))
+	return out
+}
+
+// countedKind names the error class a failed generation request counts under,
+// or "" when it must not count. Only auth, payment and permission refusals can
+// describe the credential. A 429 is booked as a limit, a 4xx such as 400 or 404
+// describes the request, a 5xx or 529 describes upstream, and a model-scoped
+// 403 refuses one model; none of those says the account is unusable.
+func countedKind(status int, f upstreamError) string {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired:
+	case http.StatusForbidden:
+		if f.modelScoped {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return fmt.Sprintf("%d:%s", status, f.errorType)
+}
+
+// isGenerationRequest reports whether r asks a model for a completion. Only
+// those count toward suspension: a model listing or token count does not show
+// that the account can serve a generation, so it neither extends nor resets a
+// streak.
+func isGenerationRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		(r.URL.Path == "/v1/messages" || r.URL.Path == OpenAIBasePath+"/chat/completions")
+}
+
+// noteUpstreamError books a failed upstream response against the credential
+// that carried it. Every such failure bumps error_count. A known account-level
+// failure suspends at once, and repeated counted failures suspend once the
+// policy is met. Gateways never suspend: their errors describe the gateway
+// (see provider.ErrorsDescribeCredential). The write uses a context that
+// survives a client disconnect, so a suspension is never lost to one.
+func (h *Handler) noteUpstreamError(ctx context.Context, cred *creds.Credential, up provider.Provider, generation bool, status int, f upstreamError) {
+	ctx = context.WithoutCancel(ctx)
+	kind, immediate, reason := "", false, ""
+	if up.ErrorsDescribeCredential() {
+		if f.accountCode != "" {
+			immediate, reason = true, f.accountReason
+		}
+		if generation && !immediate {
+			kind = countedKind(status, f)
+			if kind != "" {
+				reason = "repeated upstream errors (" + kind + ")"
+			}
+		}
+	}
+	tripped, err := creds.RecordError(ctx, h.db, cred.ID, kind, immediate, reason, h.Suspend, time.Now())
+	if err != nil {
+		h.log.Warn("record upstream error", "cred", cred.ID, "err", err)
+		return
+	}
+	if tripped {
+		// Logged without the upstream message: it can carry prompts or key material.
+		h.log.Error("credential suspended after upstream errors; it leaves selection until enabled",
+			"cred", cred.ID, "label", cred.Label, "provider", string(up.ID),
+			"kind", kind, "code", f.accountCode, "reason", reason)
+	}
 }
 
 func safeErrorType(kind string) string {
@@ -411,6 +506,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 	// base URL carries a path prefix (/api/anthropic), so this concatenates
 	// onto the base rather than swapping a host.
 	up := provider.Get(credProvider(cred))
+	generation := isGenerationRequest(r)
 	requestURI := r.URL.RequestURI()
 	openAIStream := false
 	inboundOpenAI := IsOpenAIPath(r.URL.Path)
@@ -429,7 +525,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			n, err := w.Write(payload)
-			_ = creds.MarkSuccess(r.Context(), h.db, cred.ID)
+			_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, false)
 			return forwardResult{status: http.StatusOK, rxBytes: int64(n), complete: err == nil && n == len(payload)}
 		case "/v1/messages":
 			translated, stream, err := translateAnthropicToOpenAI(body)
@@ -565,7 +661,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 		// and say what actually needs fixing.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		errorType := upstreamErrorType(raw, resp.Header.Get("Content-Encoding"))
+		errorType := parseUpstreamError(up.ID, resp.StatusCode, raw, resp.Header.Get("Content-Encoding")).errorType
 		if msg, ok := provider.GatewayAuthFailure(up.ID, raw); ok {
 			// The gateway could not attest the deployment or exchange a key;
 			// the key itself was never judged, so it stays in the pool.
@@ -591,7 +687,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 		// dead. The body is kept whole in case it is relayed.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		_ = resp.Body.Close()
-		errorType := upstreamErrorType(raw, resp.Header.Get("Content-Encoding"))
+		errorType := parseUpstreamError(up.ID, resp.StatusCode, raw, resp.Header.Get("Content-Encoding")).errorType
 		fresh, refreshed, rerr := h.refresher.RefreshRejected(r.Context(), cred.ID, cred.AccessToken)
 		switch {
 		case rerr == nil:
@@ -600,7 +696,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			return h.forward(w, r, body, requestedModel, fresh, false, captureText, captureSummary)
 		case errors.Is(rerr, creds.ErrTokenAlive):
 			// Not the token's fault: relay upstream's answer as it came. The
-			// generic >= 400 branch below runs MarkError; no status changes.
+			// The post-relay defer books the error; no status changes here.
 			h.log.Warn("upstream 401 on a live token; relayed without a refresh",
 				"cred", cred.ID, "label", cred.Label, "path", r.URL.Path,
 				"error_type", errorType, "err", rerr)
@@ -647,9 +743,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			)
 		}()
 	} else if resp.StatusCode == http.StatusOK {
-		_ = creds.MarkSuccess(r.Context(), h.db, cred.ID)
-	} else if resp.StatusCode >= 400 {
-		_ = creds.MarkError(r.Context(), h.db, cred.ID)
+		_ = creds.MarkSuccess(r.Context(), h.db, cred.ID, generation)
 	}
 
 	defer resp.Body.Close()
@@ -693,7 +787,12 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, body []byte, r
 			result.complete = result.complete && cap.Complete()
 			result.errorType = cap.ErrorType()
 		} else if resp.StatusCode >= 400 {
-			result.errorType = upstreamErrorType(errorBody, resp.Header.Get("Content-Encoding"))
+			failure := parseUpstreamError(up.ID, resp.StatusCode, errorBody, resp.Header.Get("Content-Encoding"))
+			result.errorType = failure.errorType
+			// A 429 was already booked as a limit above.
+			if resp.StatusCode != http.StatusTooManyRequests {
+				h.noteUpstreamError(r.Context(), cred, up, generation, resp.StatusCode, failure)
+			}
 		}
 	}()
 

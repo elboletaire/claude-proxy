@@ -512,14 +512,18 @@ func (m *model) toggleCred(c *creds.Credential) tea.Cmd {
 	id := c.ID
 	target := creds.StatusDisabled
 	verb := "disabled"
-	if c.Status == creds.StatusDisabled {
+	suffix := ""
+	if c.Status == creds.StatusDisabled || c.Status == creds.StatusSuspended {
 		target, verb = creds.StatusActive, "enabled"
+	}
+	if c.Status == creds.StatusSuspended {
+		suffix = " (was suspended: " + c.StatusReason + ")"
 	}
 	return func() tea.Msg {
 		if err := creds.SetStatus(context.Background(), db, id, target); err != nil {
 			return actionDoneMsg{err: err}
 		}
-		return actionDoneMsg{msg: verb + " " + id}
+		return actionDoneMsg{msg: verb + " " + id + suffix}
 	}
 }
 

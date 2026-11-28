@@ -209,6 +209,11 @@ disable: ## Mark a credential disabled (ID=cred_xxx).
 	@if [ -z "$(ID)" ]; then echo "usage: make disable ID=cred_xxx"; exit 2; fi
 	$(RUN) creds disable "$(ID)" --db $(DB)
 
+# usage: make enable ID=cred_xxx
+enable: ## Set a credential active again, lifting any suspension (ID=cred_xxx).
+	@if [ -z "$(ID)" ]; then echo "usage: make enable ID=cred_xxx"; exit 2; fi
+	$(RUN) creds enable "$(ID)" --db $(DB)
+
 # usage: make rm ID=cred_xxx
 rm: ## Remove a credential (ID=cred_xxx).
 	@if [ -z "$(ID)" ]; then echo "usage: make rm ID=cred_xxx"; exit 2; fi
@@ -328,7 +333,7 @@ distclean: clean ## clean + remove built image and .env.
 	rm -f $(ENV_FILE)
 
 .PHONY: help env token rotate-token fix-perms build pull up down restart logs logs-traefik tls-info ps lint lint-install \
-        tui import update list usage usage-history disable rm refresh weight \
+        tui import update list usage usage-history disable enable rm refresh weight \
         export-credentials import-credentials \
         user-create user-list user-stats user-token user-disable user-enable user-rm user-refresh \
         health credentials conversations stats ui \

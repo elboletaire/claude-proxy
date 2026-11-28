@@ -342,7 +342,7 @@ func TestMarkCounters(t *testing.T) {
 	}
 
 	// MarkSuccess heals a limited credential back to active and clears retry_after.
-	if err := MarkSuccess(ctx, db, c.ID); err != nil {
+	if err := MarkSuccess(ctx, db, c.ID, true); err != nil {
 		t.Fatalf("mark-success: %v", err)
 	}
 	got, _ = Get(ctx, db, c.ID)

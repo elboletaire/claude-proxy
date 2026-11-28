@@ -96,7 +96,17 @@ Claude Code (ANTHROPIC_BASE_URL → proxy)
         API key → marked revoked immediately (nothing to refresh);
         delegated-auth gateway (Codex sidecar) → relayed, status untouched
       → on 429: mark credential "limited", synthesize Retry-After if missing → pass 429 to client
-      → on 200: heal "limited" → "active" immediately
+      → on 200: heal "limited" → "active" immediately; a generation success also
+        resets the error streak and lifts a suspension
+      → on a failed upstream response (post-relay, `noteUpstreamError`): every
+        non-429 error bumps `error_count`. A 401/402/403 counts toward suspension
+        only on a generation request (`POST /v1/messages`, `/openai/v1/chat/completions`)
+        and never for a model-scoped 403; 400/404/413/422/5xx/529/429/transport never count.
+        Five consecutive identical counted errors over two minutes, or one known
+        org-level refusal (`provider.AccountFailure`), set `suspended` with a fixed
+        reason. Codex/Gemini (DelegatedAuth) and Privatemode (AttestingGateway) are
+        never suspended (`provider.ErrorsDescribeCredential`). Raw upstream messages
+        are never stored or logged.
   → SSE response streamed back verbatim
   → request_log row written (user, cred, status, bytes, latency)
 ```
@@ -815,7 +825,7 @@ Tables (`internal/store/schema.go`), among them `plugins` and `plugin_env` (clau
 `anthropic` | `glm` | `mimo` | `codex` | `gemini` | `privatemode` | `custom` | `custom_openai`, added via
 the swallow-duplicate `ALTER TABLE` mechanism — its `DEFAULT 'anthropic'` is
 what migrates existing rows, no backfill needed),
-`conversations` (whose `id` is the provider-qualified sticky key), `rr_cursor` (legacy round-robin state), `user_tokens` (named bearer tokens, plus the per-user usage cap `limit_output_tokens` / `limit_window_seconds`, `0` = unlimited, `block_suggestions` = suppress Claude Code's prompt-suggestion requests, and `spread_subagents` = give each Claude Code subagent its own binding, default `1`), `request_log` (one row per forwarded request, for per-user stats), `usage_history` (utilization snapshots driving selection), `prompt_log` (last user prompt per `POST /v1/messages`, `user_token_id` FK `ON DELETE SET NULL`; never stores responses, gated + retained by `CLAUDE_PROXY_PROMPT_RETENTION_DAYS`, captured in `internal/proxy/promptcapture.go` and pruned by its hourly janitor), `conversation_message` (opt-in whole-conversation capture: `UNIQUE(conv_id, seq)` where `seq` is the message's index in the request's `messages` array, so re-sent history is idempotent; same retention window and janitor as `prompt_log`). Deleting a credential cascades to `usage_history` (`ON DELETE CASCADE`); `conversations` bindings are cleared inside `creds.Delete`'s transaction, since older DBs created that FK without a cascade clause. `request_log` additionally carries per-request token usage columns (`model`, `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`), added via the existing swallow-duplicate `ALTER TABLE` migration mechanism and populated by `internal/proxy/usagecapture.go` from the tee'd response stream (SSE and non-streaming JSON) — this feeds the web UI's token stats and never affects what the client receives. Core dependency: `modernc.org/sqlite` (pure Go, no CGO required); `guptarohit/asciigraph` for usage charts and `charmbracelet/bubbletea`+`lipgloss`+`bubbles` for the management TUI.
+`credentials.status_reason` / `status_since` and the `error_streak*` columns hold account-level suspension state (`suspended` is set only by `creds.RecordError`, and cleared by `SetStatus`, a reconnect, or a successful generation request); `conversations` (whose `id` is the provider-qualified sticky key), `rr_cursor` (legacy round-robin state), `user_tokens` (named bearer tokens, plus the per-user usage cap `limit_output_tokens` / `limit_window_seconds`, `0` = unlimited, `block_suggestions` = suppress Claude Code's prompt-suggestion requests, and `spread_subagents` = give each Claude Code subagent its own binding, default `1`), `request_log` (one row per forwarded request, for per-user stats), `usage_history` (utilization snapshots driving selection), `prompt_log` (last user prompt per `POST /v1/messages`, `user_token_id` FK `ON DELETE SET NULL`; never stores responses, gated + retained by `CLAUDE_PROXY_PROMPT_RETENTION_DAYS`, captured in `internal/proxy/promptcapture.go` and pruned by its hourly janitor), `conversation_message` (opt-in whole-conversation capture: `UNIQUE(conv_id, seq)` where `seq` is the message's index in the request's `messages` array, so re-sent history is idempotent; same retention window and janitor as `prompt_log`). Deleting a credential cascades to `usage_history` (`ON DELETE CASCADE`); `conversations` bindings are cleared inside `creds.Delete`'s transaction, since older DBs created that FK without a cascade clause. `request_log` additionally carries per-request token usage columns (`model`, `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`), added via the existing swallow-duplicate `ALTER TABLE` migration mechanism and populated by `internal/proxy/usagecapture.go` from the tee'd response stream (SSE and non-streaming JSON) — this feeds the web UI's token stats and never affects what the client receives. Core dependency: `modernc.org/sqlite` (pure Go, no CGO required); `guptarohit/asciigraph` for usage charts and `charmbracelet/bubbletea`+`lipgloss`+`bubbles` for the management TUI.
 
 ### Write contention (`internal/store/store.go`, `retry.go`)
 
@@ -902,7 +912,7 @@ go run ./cmd/claude-proxy tui --db ./data/proxy.db
 ```
 
 TUI keys — Credentials tab: `r` refresh token, `u` update token from a fresh login file,
-`w` set weight, `d` disable/enable, `x` delete, `i` import from file, `p` paste a
+`w` set weight, `d` disable/enable (also re-enables a suspended credential), `x` delete, `i` import from file, `p` paste a
 `.credentials.json` directly (multi-line; `ctrl+s` to import). Users tab: `c` create,
 `R` rotate token, `d` disable/enable, `x` delete. `tab` switches tabs, `q` quits.
 
@@ -1008,6 +1018,7 @@ make usage                       # Fetch live Anthropic 5h/7d usage for credenti
 make usage ID=cred_xxx           # Fetch Anthropic usage for one credential
 make usage-history PERIOD=24h    # Chart stored usage history (optional ID=cred_xxx)
 make disable ID=...              # Exclude from selection
+make enable ID=...               # Back to active; also lifts an automatic suspension
 make rm ID=...                   # Delete credential
 make refresh ID=...              # Refresh a token near expiry (skips a working one)
 make weight ID=... W=N           # Adjust selection weight
@@ -1017,7 +1028,7 @@ cat f.jsonl | make import-credentials  # Restore from backup
 
 Weights default: `max/team/enterprise=5`, `pro=1` (derived from subscription tier in the credential file).
 
-CLI equivalents live under `claude-proxy creds <import|add-key|set-endpoint|add-custom|update|export|import-bulk|list|usage|usage-history|disable|rm|refresh|set-weight>`.
+CLI equivalents live under `claude-proxy creds <import|add-key|set-endpoint|add-custom|update|export|import-bulk|list|usage|usage-history|disable|enable|rm|refresh|set-weight>`.
 
 ## User Token Management (multi-user auth)
 

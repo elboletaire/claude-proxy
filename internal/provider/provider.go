@@ -16,6 +16,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -229,6 +230,15 @@ type Provider struct {
 	AttestingGateway bool
 }
 
+// ErrorsDescribeCredential reports whether an upstream error can be blamed on
+// the credential that carried the request. A delegated-auth gateway retries
+// every account it holds before answering 401, and an attesting gateway answers
+// for its own attestation or network failures, so neither error ever suspends
+// the credential behind it.
+func (p Provider) ErrorsDescribeCredential() bool {
+	return !p.DelegatedAuth && !p.AttestingGateway
+}
+
 // PrivatemodeSidecarURL is the bundled privatemode-proxy sidecar, reachable by
 // its Compose service name on the private network.
 const PrivatemodeSidecarURL = "http://privatemode-proxy:8080"
@@ -408,6 +418,22 @@ func GatewayAuthFailure(p ID, body []byte) (string, bool) {
 		return "", false
 	}
 	return msg, true
+}
+
+// AccountFailure recognises an upstream error that is a verdict on the whole
+// account rather than on one request. Anthropic answers an organisation that
+// does not allow Claude subscription OAuth with a 401 or 403 naming it, and the
+// account stays unusable until the organisation changes that. The returned code
+// and reason are fixed strings; the upstream text is never returned.
+func AccountFailure(p ID, status int, body []byte) (code, reason string, ok bool) {
+	if p != Anthropic || (status != http.StatusUnauthorized && status != http.StatusForbidden) {
+		return "", "", false
+	}
+	if !strings.Contains(string(body), "OAuth authentication is currently not allowed for this organization") {
+		return "", "", false
+	}
+	return "org_oauth_disabled",
+		"Anthropic: organization does not allow Claude subscription (OAuth) access (org setting or past-due payment)", true
 }
 
 // Default is the provider assumed for credentials and requests that name none.
