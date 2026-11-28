@@ -11,6 +11,8 @@ export async function render(root) {
   let rows = [];
   let selected = "all";
   let scopedLabel = "";
+  // Reset status per saturated credential, read once per load (see loadResetStatus).
+  const resetStatus = new Map();
   const refresh = button("Refresh snapshots", { onClick: load });
   const head = sectionHead("Subscriptions", "Your upstream capacity, organized by provider. Quota windows are independent: either one reaching 100% can block requests.", [refresh]);
   const overview = el("div", { class: "subscription-overview" });
@@ -61,7 +63,23 @@ export async function render(root) {
         el("div", { class: "subscription-grid" }, list.map((r) => subCard(r, pendingResets))),
       ]));
     }
-    for (const { slot, row } of pendingResets) mountReset(slot, row, load);
+    for (const { slot, row } of pendingResets) {
+      const st = resetStatus.get(row.credential_id);
+      if (st) mountReset(slot, row, st, load);
+    }
+  }
+
+  // One status read per saturated card per load, so filter clicks that only
+  // redraw never call the upstream again.
+  async function loadResetStatus() {
+    resetStatus.clear();
+    await Promise.all(rows.filter(canOfferReset).map(async (r) => {
+      try {
+        resetStatus.set(r.credential_id, await api.limitReset(r.credential_id));
+      } catch {
+        // No button for this card: the reset is experimental.
+      }
+    }));
   }
 
   async function load() {
@@ -73,6 +91,7 @@ export async function render(root) {
       rows = result || [];
       if (selected !== "all" && !rows.some((r) => (r.provider || "anthropic") === selected)) selected = "all";
       scopedLabel = rows.find((r) => r.seven_day_scoped?.label)?.seven_day_scoped.label || "";
+      await loadResetStatus();
       draw();
       renderCharts(chartsWrap, scopedLabel);
     } catch (e) {
@@ -147,10 +166,8 @@ function subCard(r, pendingResets) {
   const scoped = r.seven_day_scoped || null;
   const sel = r.selection || null;
   const noUsageAPI = r.has_usage_api === false;
-  // Only a saturated Anthropic card can offer a reset. Its button is filled in
-  // after draw() has placed the card (see mountReset).
-  const resetSlot = r.provider === "anthropic" && r.has_usage_api && sel?.saturated
-    ? el("span", { class: "sub-card__reset" }) : null;
+  // Its button is filled in after draw() has placed the card (see mountReset).
+  const resetSlot = canOfferReset(r) ? el("span", { class: "sub-card__reset" }) : null;
   if (resetSlot) pendingResets.push({ slot: resetSlot, row: r });
   return el("article", { class: "card sub-card" + (r.status === "disabled" ? " sub-card--disabled" : ""), "aria-label": r.label || r.credential_id }, [
     el("div", { class: "sub-card__head" }, [
@@ -183,13 +200,7 @@ function subCard(r, pendingResets) {
 // mountReset asks the server whether a saturated Anthropic card has a reset
 // grant and fills the slot with a button. The reset is experimental, so any
 // failure leaves the slot empty: no button is the normal outcome, not an error.
-async function mountReset(slot, r, reload) {
-  let st;
-  try {
-    st = await api.limitReset(r.credential_id);
-  } catch {
-    return;
-  }
+function mountReset(slot, r, st, reload) {
   if (!slot.isConnected || st.reason === "unsupported") return;
   const btn = button("Reset", {
     disabled: !st.available,
@@ -198,6 +209,17 @@ async function mountReset(slot, r, reload) {
   });
   btn.classList.add("btn--sm");
   slot.append(btn);
+  // The reason is visible text too, so touch, keyboard and phone users see it.
+  if (!st.available) {
+    const note = el("span", { class: "sub-card__reset-note", id: `reset-hint-${r.credential_id}`, text: refusalText(st.reason, st.cooldown_until) });
+    btn.setAttribute("aria-describedby", note.id);
+    slot.append(note);
+  }
+}
+
+// Only a saturated Anthropic card can offer a reset.
+function canOfferReset(r) {
+  return r.provider === "anthropic" && !!r.has_usage_api && !!r.selection?.saturated;
 }
 
 function grantTitle(g) {
@@ -233,7 +255,7 @@ function confirmReset(r, st, reload) {
     },
   });
   m = modal({
-    title: "Reset rate limit",
+    title: `Reset rate limit · ${r.label || r.credential_id}`,
     subtitle: "Experimental Anthropic feature: it is undocumented and may change or disappear without notice.",
     body: el("p", { class: "confirm-msg", text: `Refills your ${windowNames(st.saturated_window)} limit now · ${g.resets_left} left${useBy}` }),
     actions: [cancel, ok],

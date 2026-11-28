@@ -47,10 +47,9 @@ const GEMINI_ACCOUNTS = [
 const SIDECAR_ACCOUNTS = { codex: CODEX_ACCOUNTS, gemini: GEMINI_ACCOUNTS };
 const sidecarOAuthPolls = { codex: 0, gemini: 0 };
 
-// Rate-limit reset (GET/POST /credentials/{id}/limit-reset). cred_ck88 is
-// offered one session grant; cred_dz17 is saturated but in cooldown. A claim
-// is per session: it clears the five-hour window, so the card stops being
-// saturated and a second claim answers already_used.
+// Rate-limit reset (GET/POST /credentials/{id}/limit-reset): cred_ck88 is
+// offered one session grant, cred_dz17 is saturated in cooldown. A claim
+// clears the five-hour window for the session, so later claims are refused.
 const RESET_GRANT = { cred_ck88: { id: "grant_session_1", label: "Session reset", kind: "session", ends_in: 3 * 86400 } };
 const RESET_COOLDOWN = { cred_dz17: 1800 };
 const resetsLeft = new Map([["cred_ck88", 1]]);
@@ -1041,12 +1040,13 @@ window.fetch = async (input, init = {}) => {
       const b = JSON.parse(init.body || "{}");
       if (!/^[a-z0-9_-]{1,40}$/.test(b.grant_id || "")) return json({ error: "grant_id must be 1-40 characters of [a-z0-9_-]" }, 400);
       const grant = RESET_GRANT[c.id];
-      if (grant && resetClaimed.has(c.id) && b.grant_id === grant.id) return json({ result: "already_used", resets_left: resetsLeft.get(c.id) ?? 0 });
       const view = limitResetView(c);
       if (!view.available) return json(view, 409);
       if (view.grant.id !== b.grant_id) return json({ available: false, reason: "grant not offered" }, 409);
       resetClaimed.add(c.id);
       resetsLeft.set(c.id, view.grant.resets_left - 1);
+      // As afterReset in webui/limitreset.go: a limited credential serves again.
+      if (c.status === "limited") c.status = "active";
       return json({ result: "reset", resets_left: resetsLeft.get(c.id), cleared: ["five_hour"] });
     }
     const epm = path.match(/^\/credentials\/([^/]+)\/endpoint$/);
