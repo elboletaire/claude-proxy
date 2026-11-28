@@ -332,7 +332,9 @@ value claims.
   response is tolerated defensively, and any failure simply means no reset is
   offered. Only Anthropic OAuth credentials can reset. The route answers without
   contacting Anthropic unless the latest `usage_history` snapshot has a window
-  at 100% (five-hour checked first). The reset status is cached for 60 seconds.
+  at 100%. Every saturated window must be cleared: with both five-hour and
+  seven-day at 100%, only a grant clearing both is offered (a `gives_back_weekly`
+  grant counts for seven-day). The reset status is cached for 60 seconds.
   Response (HTTP 200):
   - `{"available":false,"reason":"not_saturated"}`: no window at 100%; no upstream call.
   - `{"available":false,"reason":"unsupported"}`: not an Anthropic credential, or
@@ -341,7 +343,8 @@ value claims.
     `weekly_resets_at` when the status has them. `<why>` is the grant's
     `unavailable_reason`, the account's `ineligible_reason`, `cooldown`,
     `no resets left`, `no grant clears five_hour`, and so on.
-  - `{"available":true,"saturated_window":"five_hour","grant":{"id","label","kind","resets_left","ends_at"},"cooldown_until"?,"weekly_resets_at"?}`:
+  - `{"available":true,"saturated_window":"five_hour"|"seven_day"|"five_hour+seven_day","grant":{"id","label","kind","resets_left","ends_at"},"cooldown_until"?,"weekly_resets_at"?}`:
+    `saturated_window` joins every window at 100% with `+`;
     `kind` is the grant's type (`session`, `weekly` or `full`), `ends_at` is
     RFC3339 or null.
   `502` when the status request to Anthropic fails.
@@ -351,7 +354,8 @@ value claims.
   POSTs, so only one claim is sent. Under that lock the route re-reads the
   latest snapshot and the reset status, and sends nothing unless the window is
   still saturated and the named grant is still offered. Otherwise it answers
-  `409` with the same body as the GET (`available:false` and a `reason`). The
+  `409` with `{"available":false,"reason":"<why>"}` (the GET shape, with no
+  grant; a grant that is no longer offered reports `grant not offered`). The
   claim's `request_id` is an idempotency key: it is reused for the same
   credential and grant for 10 minutes after a claim that ended in `unavailable`,
   `rate_limited`, `auth_error` or a transport error, and is fresh otherwise.
