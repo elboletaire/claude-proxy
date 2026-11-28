@@ -26,9 +26,12 @@ export function onUnauthorized(fn) {
 }
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, body) {
     super(message);
     this.status = status;
+    // The parsed response body, for callers that read more than the message
+    // (a 409 refusal carries its reason there, not in `error`).
+    this.body = body;
   }
 }
 
@@ -65,7 +68,7 @@ async function request(method, path, body) {
   }
   if (!res.ok) {
     const msg = (data && data.error) || res.statusText || "Request failed";
-    throw new ApiError(msg, res.status);
+    throw new ApiError(msg, res.status, data);
   }
   return data;
 }
@@ -123,6 +126,11 @@ export const api = {
   // Replace a custom-host credential's declared model list.
   updateCredModels: (id, models) =>
     request("POST", `/credentials/${enc(id)}/models`, { models }),
+  // Rate-limit reset for a saturated Anthropic subscription (experimental,
+  // undocumented upstream). GET says whether a grant is offered; POST spends it.
+  limitReset: (id) => request("GET", `/credentials/${enc(id)}/limit-reset`),
+  claimLimitReset: (id, grantID) =>
+    request("POST", `/credentials/${enc(id)}/limit-reset`, { grant_id: grantID }),
   // Sidecar channels (CLIProxyAPI): "codex" for OpenAI Codex, "gemini" for
   // Google Gemini via Antigravity. Same endpoints under /api/<channel>/.
   sidecar: (ch) => ({

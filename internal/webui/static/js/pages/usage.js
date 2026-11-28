@@ -1,10 +1,10 @@
-import { api } from "../api.js";
-import { el, clear, spinner, errorState, emptyState, statusBadge, button } from "../ui.js";
+import { api, ApiError } from "../api.js";
+import { el, clear, spinner, errorState, emptyState, statusBadge, button, modal, toast } from "../ui.js";
 import { providerInfo, providerMark, groupProviders } from "../providers.js";
 import { meter, chartFrame, periodControl, segmented, sectionHead } from "../components.js";
 import { getWindow, setWindowPeriod, setWindowCustom } from "../store.js";
 import { timeChart } from "../charts.js";
-import { pct, relTime, countdown, compactNum } from "../format.js";
+import { pct, relTime, countdown, compactNum, localTime } from "../format.js";
 
 export async function render(root) {
   clear(root);
@@ -21,6 +21,7 @@ export async function render(root) {
 
   function draw() {
     const groups = groupProviders(rows);
+    const pendingResets = [];
     clear(overview);
     const ready = rows.filter((r) => r.status === "active" && !r.selection?.saturated).length;
     for (const [label, value] of [["Connected accounts", rows.length], ["Available", ready], ["Providers", groups.length]]) {
@@ -57,9 +58,10 @@ export async function render(root) {
           ]),
           el("span", { class: "provider-section__count", text: `${available} / ${list.length} available` }),
         ]),
-        el("div", { class: "subscription-grid" }, list.map(subCard)),
+        el("div", { class: "subscription-grid" }, list.map((r) => subCard(r, pendingResets))),
       ]));
     }
+    for (const { slot, row } of pendingResets) mountReset(slot, row, load);
   }
 
   async function load() {
@@ -139,12 +141,17 @@ function unreportedRow(label, note) {
   ]);
 }
 
-function subCard(r) {
+function subCard(r, pendingResets) {
   const five = r.five_hour || {};
   const seven = r.seven_day || {};
   const scoped = r.seven_day_scoped || null;
   const sel = r.selection || null;
   const noUsageAPI = r.has_usage_api === false;
+  // Only a saturated Anthropic card can offer a reset. Its button is filled in
+  // after draw() has placed the card (see mountReset).
+  const resetSlot = r.provider === "anthropic" && r.has_usage_api && sel?.saturated
+    ? el("span", { class: "sub-card__reset" }) : null;
+  if (resetSlot) pendingResets.push({ slot: resetSlot, row: r });
   return el("article", { class: "card sub-card" + (r.status === "disabled" ? " sub-card--disabled" : ""), "aria-label": r.label || r.credential_id }, [
     el("div", { class: "sub-card__head" }, [
       el("div", { class: "sub-card__identity" }, [
@@ -155,6 +162,7 @@ function subCard(r) {
         sel && sel.saturated ? el("span", { class: "badge badge--critical", title: "Excluded from new sessions" }, [
           el("span", { class: "badge__dot" }), el("span", { text: "saturated" }),
         ]) : null,
+        resetSlot,
         statusBadge(r.status),
       ]),
     ]),
@@ -170,6 +178,95 @@ function subCard(r) {
       ? "metered by this proxy — no quota API upstream"
       : (r.captured_at ? `snapshot ${relTime(tsOf(r.captured_at))}` : "no snapshot yet") }),
   ]);
+}
+
+// mountReset asks the server whether a saturated Anthropic card has a reset
+// grant and fills the slot with a button. The reset is experimental, so any
+// failure leaves the slot empty: no button is the normal outcome, not an error.
+async function mountReset(slot, r, reload) {
+  let st;
+  try {
+    st = await api.limitReset(r.credential_id);
+  } catch {
+    return;
+  }
+  if (!slot.isConnected || st.reason === "unsupported") return;
+  const btn = button("Reset", {
+    disabled: !st.available,
+    title: st.available ? grantTitle(st.grant) : refusalText(st.reason, st.cooldown_until),
+    onClick: () => confirmReset(r, st, reload),
+  });
+  btn.classList.add("btn--sm");
+  slot.append(btn);
+}
+
+function grantTitle(g) {
+  const parts = [g.label, `${g.resets_left} left`];
+  if (g.ends_at) parts.push(`use by ${localTime(Date.parse(g.ends_at) / 1000)}`);
+  return parts.join(" · ");
+}
+
+function refusalText(reason, cooldownUntil) {
+  if (reason === "cooldown") {
+    return cooldownUntil ? `Cooling down until ${localTime(Date.parse(cooldownUntil) / 1000)}` : "Cooling down";
+  }
+  if (reason === "not_saturated") return "Not at its limit";
+  return `Unavailable: ${reason || "unknown"}`;
+}
+
+// windowNames turns "five_hour+seven_day" into "5-hour and 7-day".
+function windowNames(joined) {
+  const names = { five_hour: "5-hour", seven_day: "7-day" };
+  return (joined || "").split("+").map((w) => names[w] || w).join(" and ");
+}
+
+function confirmReset(r, st, reload) {
+  const g = st.grant;
+  const useBy = g.ends_at ? ` · use by ${localTime(Date.parse(g.ends_at) / 1000)}` : "";
+  let m;
+  const cancel = button("Cancel", { onClick: () => m.close() });
+  const ok = button("Reset limit", {
+    kind: "primary",
+    onClick: () => {
+      m.close();
+      claimReset(r, g.id, reload);
+    },
+  });
+  m = modal({
+    title: "Reset rate limit",
+    subtitle: "Experimental Anthropic feature: it is undocumented and may change or disappear without notice.",
+    body: el("p", { class: "confirm-msg", text: `Refills your ${windowNames(st.saturated_window)} limit now · ${g.resets_left} left${useBy}` }),
+    actions: [cancel, ok],
+  });
+}
+
+// Result toasts by Anthropic's answer; anything else gets a generic line.
+const RESET_RESULTS = {
+  reset: ["good", "Limit reset: the rate limit was refilled."],
+  already_used: ["warning", "That reset was already used."],
+  not_limited: ["info", "The account is not limited any more; nothing to reset."],
+  cooldown: ["warning", "Resets are cooling down for this account. Try again later."],
+  ineligible: ["warning", "This account is not eligible for a reset."],
+  unavailable: ["warning", "Anthropic has no reset available right now."],
+  rate_limited: ["warning", "Anthropic is rate-limiting reset requests. Try again later."],
+  auth_error: ["critical", "Anthropic rejected this account's login. Reconnect the subscription."],
+};
+
+async function claimReset(r, grantID, reload) {
+  try {
+    const out = await api.claimLimitReset(r.credential_id, grantID);
+    const [kind, text] = RESET_RESULTS[out.result] || ["warning", `Anthropic answered "${out.result}".`];
+    toast(text, kind, 6000);
+  } catch (e) {
+    // A 409 is a refusal before any claim was sent; its body carries the reason.
+    if (e instanceof ApiError && e.status === 409 && e.body) {
+      toast(`Reset not applied: ${refusalText(e.body.reason, e.body.cooldown_until).toLowerCase()}.`, "warning", 6000);
+    } else {
+      toast(e.message, "critical", 6000);
+    }
+  } finally {
+    reload();
+  }
 }
 
 // quotaMeters lists the utilization windows the upstream actually enforces.
