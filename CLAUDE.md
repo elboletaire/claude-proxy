@@ -406,7 +406,9 @@ pushes it via `SetWeight`. `AccountScore` is `pool.EffectiveScore(base_weight,
 sd%, sd_resets_at, now)` — the same function `weightedRandPick` uses, so only
 the 7-day window weighs — for a plan that publishes a 7-day window, and
 `base_weight × room_5h` for an account that publishes none (Gemini, see
-below). The sidecar's routing strategy must therefore be
+below). As in the pool, the 5-hour window is a ceiling: an account at 100% of
+it scores 0, which `EffectiveWeights` floors to weight 1. The sidecar's
+routing strategy must therefore be
 `weighted-round-robin`
 (`config/cliproxy.yaml.tmpl`); with `round-robin` the computed weights are
 ignored. Windows are picked by their published length (300 min → 5h, 10080

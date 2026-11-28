@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/p4u/claude-proxy/internal/pool"
 )
 
 func TestParseCodexQuotaMapsByWindowMinutes(t *testing.T) {
@@ -96,12 +98,12 @@ func TestLatestQuotaFallsBackToNewestModelBlock(t *testing.T) {
 func TestEffectiveWeightsScalesByScore(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	accounts := []Account{
-		// Fresh 5h+7d, weight 1 → score ~1
-		{Name: "A", Quota: CodexQuota{HasSignals: true, FiveHourPct: 0, SevenDayPct: 0}},
-		// Half-saturated → smaller score
-		{Name: "B", Quota: CodexQuota{HasSignals: true, FiveHourPct: 50, SevenDayPct: 50}},
+		// Fresh 5h+7d, weight 1 → score 1
+		{Name: "A", Quota: CodexQuota{HasSignals: true, HasFiveHour: true, HasSevenDay: true}},
+		// 5h nearly fresh, 7d half used: scored on the 7-day window alone
+		{Name: "B", Quota: CodexQuota{HasSignals: true, HasFiveHour: true, HasSevenDay: true, FiveHourPct: 10, SevenDayPct: 50}},
 		// Fully saturated → floor 1
-		{Name: "C", Quota: CodexQuota{HasSignals: true, FiveHourPct: 100, SevenDayPct: 100}},
+		{Name: "C", Quota: CodexQuota{HasSignals: true, HasFiveHour: true, HasSevenDay: true, FiveHourPct: 100, SevenDayPct: 100}},
 		// Disabled → skipped
 		{Name: "D", Disabled: true},
 	}
@@ -114,8 +116,8 @@ func TestEffectiveWeightsScalesByScore(t *testing.T) {
 	if got["A"] != effectiveWeightMax {
 		t.Fatalf("A should get max weight; got %d", got["A"])
 	}
-	if got["B"] <= 1 || got["B"] >= got["A"] {
-		t.Fatalf("B should be between floor and A; got A=%d B=%d", got["A"], got["B"])
+	if want := int64(math.Round(effectiveWeightMax * math.Pow(0.5, pool.SevenDayExp))); got["B"] != want {
+		t.Fatalf("B should be scored on its 7-day window; got %d, want %d", got["B"], want)
 	}
 	if got["C"] != 1 {
 		t.Fatalf("saturated C should floor to 1; got %d", got["C"])
@@ -126,7 +128,7 @@ func TestEffectiveWeightsUsesBaseWeightInScore(t *testing.T) {
 	// Identical quota; base 1 vs 5. Base enters pool.Score linearly, so the
 	// integer ratio must be 1:5 (± one from rounding).
 	now := time.Unix(1_700_000_000, 0)
-	q := CodexQuota{HasSignals: true, FiveHourPct: 20, SevenDayPct: 20}
+	q := CodexQuota{HasSignals: true, HasFiveHour: true, HasSevenDay: true, FiveHourPct: 20, SevenDayPct: 20}
 	accounts := []Account{{Name: "small", Quota: q}, {Name: "big", Quota: q}}
 	base := map[string]int64{"small": 1, "big": 5}
 	got := EffectiveWeights(accounts, base, now)
@@ -176,6 +178,44 @@ func TestEffectiveWeightsFollowsQuotaWithoutWeeklyWindow(t *testing.T) {
 	}
 	if got["spent"] != 1 {
 		t.Fatalf("spent should floor to 1; got %d", got["spent"])
+	}
+}
+
+// A plan that publishes a weekly window is scored on that window alone: its
+// exponent, the weekly urgency, and no share for a busy 5-hour window below
+// the ceiling.
+func TestAccountScoreWeighsWeeklyWindowWhenPublished(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	q := CodexQuota{
+		HasSignals: true, HasFiveHour: true, HasSevenDay: true,
+		FiveHourPct: 90, FiveHourResets: now.Unix() + 3600,
+		SevenDayPct: 50, SevenDayResets: now.Unix() + 36*3600,
+	}
+	want := pool.EffectiveScore(5, 50, q.SevenDayResets, now)
+	if got := AccountScore(5, q, now); math.Abs(got-want) > 1e-9 {
+		t.Fatalf("score %v, want the weekly effective score %v", got, want)
+	}
+	if want <= 5*math.Pow(0.5, pool.SevenDayExp) {
+		t.Fatal("the weekly window must be close enough to its reset for urgency to add to the score")
+	}
+}
+
+// The 5-hour window is a ceiling here as in the pool: an account at 100% of
+// it scores 0 whatever room its weekly window has, so EffectiveWeights floors
+// it to 1 instead of giving it a full share.
+func TestAccountScoreFloorsASaturatedFiveHourWindow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	saturated := CodexQuota{
+		HasSignals: true, HasFiveHour: true, HasSevenDay: true,
+		FiveHourPct: 100, FiveHourResets: now.Unix() + 3600,
+		SevenDayPct: 20, SevenDayResets: now.Unix() + 48*3600,
+	}
+	if got := AccountScore(5, saturated, now); got != 0 {
+		t.Fatalf("account at 100%% of its 5-hour window: score %v, want 0", got)
+	}
+	got := EffectiveWeights([]Account{{Name: "saturated", Quota: saturated}, {Name: "fresh"}}, nil, now)
+	if got["saturated"] != 1 || got["fresh"] != effectiveWeightMax {
+		t.Fatalf("saturated should floor to 1 next to a fresh account; got %v", got)
 	}
 }
 

@@ -78,9 +78,15 @@ func parseFloatSignal(m map[string]string, k string) float64 {
 // using the same math the Anthropic pool uses per pick: the 7-day window, as
 // for a Codex plan. An account that publishes no 7-day window is weighed by
 // its 5-hour one, because that is its only quota: Gemini reports a single
-// bucket, which parseGeminiQuota maps onto five_hour.
+// bucket, which parseGeminiQuota maps onto five_hour. As in the pool, the
+// 5-hour window is a ceiling: an account at 100% of it scores 0 whatever room
+// its weekly window has, so EffectiveWeights floors it instead of giving it a
+// full share.
 func AccountScore(baseWeight int, q CodexQuota, now time.Time) float64 {
 	q = q.Current(now)
+	if q.HasFiveHour && q.FiveHourPct >= 100 {
+		return 0
+	}
 	if !q.HasSevenDay {
 		if baseWeight < 1 {
 			baseWeight = 1
