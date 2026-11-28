@@ -46,6 +46,9 @@ type Server struct {
 
 	codexOAuthMu   sync.Mutex
 	codexOAuthLast time.Time
+
+	// resets holds the rate-limit reset routes' cache, locks and idempotency keys.
+	resets *limitResets
 }
 
 // New builds the web UI HTTP handler. It authenticates itself via a signed
@@ -103,6 +106,7 @@ func NewWithOptions(db *store.DB, refresher *creds.Refresher, opts Options) http
 		claudeLogin:   claudeoauth.New(),
 		logins:        opts.Logins,
 		defaultLimit:  opts.DefaultLimit,
+		resets:        newLimitResets(),
 	}
 }
 

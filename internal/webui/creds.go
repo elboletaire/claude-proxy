@@ -133,6 +133,10 @@ func (s *Server) credAction(w http.ResponseWriter, r *http.Request, id, action s
 			"ok": true, "id": c.ID, "status": string(c.Status),
 			"endpoint": provider.ResolveBaseURL(c.Provider, c.BaseURL),
 		})
+	case action == "limit-reset" && r.Method == http.MethodGet:
+		s.handleLimitResetGet(w, r, id)
+	case action == "limit-reset" && r.Method == http.MethodPost:
+		s.handleLimitResetPost(w, r, id)
 	case action == "models" && r.Method == http.MethodPost:
 		s.setCustomModels(w, r, id)
 	case action == "weight" && r.Method == http.MethodPost:
